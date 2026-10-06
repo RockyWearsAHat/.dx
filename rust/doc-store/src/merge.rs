@@ -78,7 +78,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use doc_core::chunk::{encode_pack_for, Pack, PackStorage};
+use doc_core::chunk::{encode_pack_for, split, Pack, PackStorage};
 use doc_core::format::parse;
 use doc_core::merge::{merge_documents, Merged};
 
@@ -128,6 +128,11 @@ pub fn merge_packs(
     storage: PackStorage,
     marker_size: usize,
 ) -> Result<MergedPack, StoreError> {
+    // Keep references to the original bytes for later chunk preservation
+    let ancestor_bytes = ancestor;
+    let ours_bytes = ours;
+    let theirs_bytes = theirs;
+
     let base = match ancestor {
         Some(bytes) => Some(documents_of(bytes, "the merge base's .doc/repo.dxcp")?),
         None => None,
@@ -175,11 +180,48 @@ pub fn merge_packs(
         .iter()
         .map(|(path, source)| (path.clone(), parse(source)))
         .collect();
-    let pack = Pack::build(
+    let mut pack = Pack::build(
         parsed
             .iter()
             .map(|(path, document)| (path.as_str(), document)),
     );
+
+    // Preserve chunks from all three sides to ensure .dx pointers don't reference
+    // missing versions. Each side might have encoded a document differently, and
+    // the .dx pointer may reference chunks from any version.
+    if let Some(base_bytes) = ancestor_bytes {
+        if let Ok(base_docs) = documents_of(base_bytes, "base pack for chunk preservation") {
+            for (_, source) in base_docs {
+                let doc = parse(&source);
+                for chunk in split(&doc) {
+                    if !pack.chunks.iter().any(|c| c.hash == chunk.hash) {
+                        pack.chunks.push(chunk);
+                    }
+                }
+            }
+        }
+    }
+
+    let ours_docs = documents_of(ours_bytes, "ours pack for chunk preservation")?;
+    for (_, source) in ours_docs {
+        let doc = parse(&source);
+        for chunk in split(&doc) {
+            if !pack.chunks.iter().any(|c| c.hash == chunk.hash) {
+                pack.chunks.push(chunk);
+            }
+        }
+    }
+
+    let theirs_docs = documents_of(theirs_bytes, "theirs pack for chunk preservation")?;
+    for (_, source) in theirs_docs {
+        let doc = parse(&source);
+        for chunk in split(&doc) {
+            if !pack.chunks.iter().any(|c| c.hash == chunk.hash) {
+                pack.chunks.push(chunk);
+            }
+        }
+    }
+
     Ok(MergedPack {
         bytes: encode_pack_for(&pack, storage),
         conflicts,
@@ -368,5 +410,34 @@ mod tests {
 
         let merged = merge(Some(&base), &ours, &theirs);
         assert_eq!(merged.documents["a.dx"], untouched);
+    }
+
+    #[test]
+    fn merge_preserves_documents_from_both_sides_when_different_files_edited() {
+        // Scenario: base has ["a.dx"], one side adds ["a.dx", "b.dx"],
+        // other side has ["a.dx", "c.dx"]. The merge must include a.dx, b.dx, and c.dx.
+        // This tests the pack rebuild process after a three-way merge.
+        let base = packed(&[("a.dx", &doc("shared"))]);
+        let ours = packed(&[("a.dx", &doc("shared")), ("b.dx", &doc("added by us"))]);
+        let theirs = packed(&[("a.dx", &doc("shared")), ("c.dx", &doc("added by them"))]);
+
+        let merged = merge(Some(&base), &ours, &theirs);
+        assert!(merged.is_clean(), "{:?}", merged.conflicts);
+        assert_eq!(
+            merged.documents.len(),
+            3,
+            "merged should have 3 documents, got: {:?}",
+            merged.documents.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(merged.documents["a.dx"], doc("shared"));
+        assert_eq!(merged.documents["b.dx"], doc("added by us"));
+        assert_eq!(merged.documents["c.dx"], doc("added by them"));
+
+        // Verify the merged bytes can be decoded and produce the same documents
+        let decoded: BTreeMap<String, String> = pack::decode(&merged.bytes, "merged")
+            .expect("decode merged pack")
+            .into_iter()
+            .collect();
+        assert_eq!(decoded, merged.documents);
     }
 }
