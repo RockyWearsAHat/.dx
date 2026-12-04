@@ -163,6 +163,11 @@ pub struct RunOptions {
     /// Variables an approved `confine=host` block must not inherit from dx's environment —
     /// how a live runner keeps an agent shell's `CARGO_TARGET_DIR` out of the gates it runs.
     pub unset_env: Vec<String>,
+    /// Arguments for this invocation (`dx_run args=`, `dx run --arg NAME=VALUE`), handed to
+    /// every block it runs as `ARG_<NAME>` environment variables. A run that carries any is
+    /// an action, not a verdict: its blocks execute even when their fingerprint is unchanged
+    /// (approval still applies). How ops.dx takes `deploy EXE CARD` in one call.
+    pub args: Vec<(String, String)>,
 }
 
 impl Default for RunOptions {
@@ -179,6 +184,7 @@ impl Default for RunOptions {
             follow_board_edges: false,
             jobs: None,
             unset_env: Vec::new(),
+            args: Vec::new(),
         }
     }
 }
@@ -769,6 +775,7 @@ fn prepare<'a>(
     }
 
     if !options.force
+        && options.args.is_empty()
         && existing.is_some_and(|output| output.hash == fingerprint && recorded_pass(output))
     {
         runs.push(BlockRun {
@@ -1648,11 +1655,11 @@ fn execute(
     // and the reader's own environment — `HOME`, `TMPDIR`, `USER` unchanged — with only the
     // `DX_*` variables every block gets. The sandbox's redirections exist for the sandbox.
     let command = if host {
-        with_dx_variables(prepared.run.clone(), block, &dirs, timeout)
+        with_dx_variables(prepared.run.clone(), block, &dirs, timeout, &options.args)
             .on_host()
             .without_env(&options.unset_env)
     } else {
-        let run = home_in_block(&prepared.run, block, &dirs, timeout);
+        let run = home_in_block(&prepared.run, block, &dirs, timeout, &options.args);
         match confine::confine(&run, &Grant::offline(writable).reading(readable)) {
             Ok(command) => command,
             Err(message) => return blocked(&message),
@@ -1788,6 +1795,7 @@ fn home_in_block(
     block: &Block,
     dirs: &plan::Dirs,
     timeout: Duration,
+    args: &[(String, String)],
 ) -> process::CommandSpec {
     let block_dir = dirs.block.to_string_lossy().into_owned();
     let redirected = run
@@ -1799,7 +1807,7 @@ fn home_in_block(
             "XDG_CACHE_HOME",
             dirs.toolchains.to_string_lossy().into_owned(),
         );
-    let mut cmd = with_dx_variables(redirected, block, dirs, timeout);
+    let mut cmd = with_dx_variables(redirected, block, dirs, timeout, args);
 
     // Pass Rust toolchain environment variables into the sandbox.
     for (key, value) in rust_toolchain_env() {
@@ -1819,11 +1827,30 @@ fn with_dx_variables(
     block: &Block,
     dirs: &plan::Dirs,
     timeout: Duration,
+    args: &[(String, String)],
 ) -> process::CommandSpec {
     let seconds = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
-    run.with_env("DX_BLOCK_ID", block.id.clone())
+    let run = run
+        .with_env("DX_BLOCK_ID", block.id.clone())
         .with_env("DX_SANDBOX", dirs.block.to_string_lossy().into_owned())
-        .with_env("DX_BLOCK_TIMEOUT", seconds.to_string())
+        .with_env("DX_BLOCK_TIMEOUT", seconds.to_string());
+    args.iter().fold(run, |run, (name, value)| {
+        run.with_env(format!("ARG_{name}"), value.clone())
+    })
+}
+
+/// One run argument, checked: its name is letters, digits and `_`, so `ARG_<NAME>` is a plain
+/// environment variable a shell block reads as `$ARG_NAME`.
+///
+/// # Errors
+/// A sentence naming the refused name.
+pub fn run_arg(name: &str, value: &str) -> Result<(String, String), String> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(format!(
+            "`{name}` is not a run argument name: use letters, digits and _ (it becomes $ARG_{name})"
+        ));
+    }
+    Ok((name.to_string(), value.to_string()))
 }
 
 /// Whether the `DX_NO_EXEC` kill switch is set.
@@ -1963,6 +1990,25 @@ mod tests {
             default_timeout: Duration::from_secs(60),
             ..RunOptions::default()
         }
+    }
+
+    /// ops.dx's `deploy EXE CARD`: one call carries its arguments, and a second call with the
+    /// same code runs again instead of answering from the cache.
+    #[test]
+    fn run_args_reach_the_block_and_always_execute() {
+        let source = "::code id=c lang=sh run\necho \"deploy $ARG_EXE\"\n::end\n";
+        let mut options = gate_options("run-args");
+        options.approve = true;
+        options.args = vec![run_arg("EXE", "v214.exe").expect("a name")];
+        let first = run_document(source, &options, &resolve::Nowhere).expect("runs");
+        assert!(
+            first.runs[0].output.contains("deploy v214.exe"),
+            "{:?}",
+            first.runs
+        );
+        let again = run_document(&first.source, &options, &resolve::Nowhere).expect("runs");
+        assert_eq!(again.runs[0].status, "ok", "{:?}", again.runs);
+        assert!(run_arg("NO-PE", "x").is_err());
     }
 
     #[test]

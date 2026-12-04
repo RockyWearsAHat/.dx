@@ -551,6 +551,23 @@ fn checkouts_to_name(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `dx_run`'s `args`: an object of names to string values, each checked by
+/// [`doc_run::run_arg`].
+fn run_args(args: &Value) -> Result<Vec<(String, String)>, String> {
+    let Some(given) = args.get("args").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    given
+        .iter()
+        .map(|(name, value)| {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string);
+            doc_run::run_arg(name, &value)
+        })
+        .collect()
+}
+
 /// `dx_list` — every document in a directory, unresolvable ones named rather than hidden.
 fn list(args: &Value, root: &Path) -> ToolResult {
     let directory = directory_arg(args, root);
@@ -1236,6 +1253,7 @@ fn run_in(args: &Value, root: &Path, cache_root: PathBuf) -> ToolResult {
             review_only,
             approve: boolean(args, "approve"),
             follow_board_edges: boolean(args, "follow_edges"),
+            args: run_args(args)?,
             ..RunOptions::default()
         },
         &workspace::resolver_for(&path),

@@ -106,6 +106,16 @@ impl Args {
             .and_then(|(_, value)| value.as_deref())
     }
 
+    /// Every value given to a repeatable `--name`, in order.
+    #[must_use]
+    pub fn values(&self, name: &str) -> Vec<&str> {
+        self.options
+            .iter()
+            .filter(|(key, _)| key == name)
+            .filter_map(|(_, value)| value.as_deref())
+            .collect()
+    }
+
     /// Whether `--name` was present at all, with or without a value.
     #[must_use]
     pub fn present(&self, name: &str) -> bool {

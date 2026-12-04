@@ -59,6 +59,14 @@ fn run_in(args: &Args, cache_root: PathBuf) -> Result<String, String> {
     let source = workspace::read(&path)?;
 
     let timeout_override = timeout_override(args);
+    let run_args = args
+        .values("arg")
+        .into_iter()
+        .map(|spec| {
+            let (name, value) = spec.split_once('=').unwrap_or((spec, ""));
+            doc_run::run_arg(name, value)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let report = run_document(
         &source,
@@ -72,6 +80,7 @@ fn run_in(args: &Args, cache_root: PathBuf) -> Result<String, String> {
             review_only: args.present("review"),
             approve: args.present("approve"),
             follow_board_edges: args.present("follow-edges"),
+            args: run_args,
             ..RunOptions::default()
         },
         &workspace::resolver_for(&path),

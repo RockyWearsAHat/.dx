@@ -900,7 +900,7 @@ STORAGE — how dx stores and manages documents
     dx merge-driver --ancestor %O --ours %A --theirs %B --path %P --marker-size %L
 
 RUN
-  dx run      <file> [--only ID] [--force] [--dry] [--timeout S]
+  dx run      <file> [--only ID] [--arg NAME=VALUE]... [--force] [--dry] [--timeout S]
               [--review] [--approve] [--follow-edges]
 
   Execution:

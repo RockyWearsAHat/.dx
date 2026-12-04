@@ -850,6 +850,14 @@ fn run_tool() -> Value {
                                     approval outlives this call and covers any document \
                                     carrying the same code. Default: false."
                 },
+                "args": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Arguments for this run, e.g. {\"EXE\": \"cpuevo-v214.exe\"}: \
+                                    each block sees $ARG_<NAME>. A run with args always \
+                                    executes (an action, not a cached verdict); approval \
+                                    still applies."
+                },
                 "follow_edges": {
                     "type": "boolean",
                     "description": "Run blocks in the order the document's board edges \
