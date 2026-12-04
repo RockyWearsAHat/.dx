@@ -1058,7 +1058,7 @@ fn source_corpus(directory: &Path) -> Vec<Loaded> {
 
 /// The searchable files git would show in `directory` (tracked, and untracked but not ignored),
 /// when it is a repository: a walk reads what `.gitignore` keeps out, and one ignored data
-/// folder (onebit-blender's 3.2 GB knowledge/raw) made every search there take 14 s.
+/// folder (3.2 GB of raw data) made every search there take 14 s.
 fn git_listed_files(directory: &Path) -> Option<Vec<PathBuf>> {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -1621,7 +1621,7 @@ mod tests {
         assert!(resolver.files_under("gone").is_none());
     }
 
-    /// A gate beside its sources (onebit-core's tools/cpuevo/lim.dx) reads `.`: the files come
+    /// A gate beside its sources reads `.`: the files come
     /// back as they are named beside the document, and the documents there are left out, or
     /// the gate's own document, rewritten by every run it folds, would stale it forever.
     #[test]
@@ -1630,7 +1630,7 @@ mod tests {
         fs::create_dir_all(root.join("build")).expect("dirs");
         fs::write(root.join("build.sh"), "cc").expect("write");
         fs::write(root.join("build/out"), "o").expect("write");
-        fs::write(root.join("lim.dx"), NOTES).expect("write");
+        fs::write(root.join("gates.dx"), NOTES).expect("write");
         let resolver = FolderResolver {
             folder: root.clone(),
         };

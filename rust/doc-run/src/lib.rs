@@ -166,7 +166,7 @@ pub struct RunOptions {
     /// Arguments for this invocation (`dx_run args=`, `dx run --arg NAME=VALUE`), handed to
     /// every block it runs as `ARG_<NAME>` environment variables. A run that carries any is
     /// an action, not a verdict: its blocks execute even when their fingerprint is unchanged
-    /// (approval still applies). How ops.dx takes `deploy EXE CARD` in one call.
+    /// (approval still applies). How an operations document takes `deploy EXE CARD` in one call.
     pub args: Vec<(String, String)>,
     /// Who asked for this run, which decides whether a `confine=host` block may execute.
     pub trigger: Trigger,
@@ -2017,7 +2017,7 @@ mod tests {
         }
     }
 
-    /// ops.dx's `deploy EXE CARD`: one call carries its arguments, and a second call with the
+    /// An operation like `deploy EXE CARD`: one call carries its arguments, and a second call with the
     /// same code runs again instead of answering from the cache.
     #[test]
     fn run_args_reach_the_block_and_always_execute() {
@@ -2036,7 +2036,7 @@ mod tests {
         assert!(run_arg("NO-PE", "x").is_err());
     }
 
-    /// Reading ops.dx re-ran its approved deploy and probe blocks on a live machine. A read
+    /// Reading an operations document re-ran its approved deploy and probe blocks on a live machine. A read
     /// never executes a host block; dx live executes one only when it is a gate (reads=).
     #[test]
     fn only_an_explicit_run_executes_a_host_operation() {

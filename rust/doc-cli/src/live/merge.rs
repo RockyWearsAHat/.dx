@@ -79,8 +79,8 @@ fn err(base_sha: String, branch_sha: String, msg: String) -> MergeStatus {
 }
 
 /// Whether a remote's copy of `base` (`<remote>/<base>`) already holds `sha`. A local base can
-/// lag the remote it is integrated on (onebit-core's main is pushed to forge from worktrees,
-/// so its local `main` sat behind): 82 of 96 branches dx live kept a checkout for were merged.
+/// lag the remote it is integrated on (a main pushed to from worktrees leaves the local
+/// `main` behind): most of the branches dx live kept a checkout for were merged.
 fn in_a_remote_base(repo: &Path, base: &str, sha: &str) -> bool {
     git(
         repo,
@@ -269,7 +269,7 @@ mod tests {
         g(d, &["commit", "-q", "-m", name]);
     }
 
-    /// onebit-core's local main lags forge/main: a branch merged there is merged.
+    /// A local main can lag the remote's: a branch merged there is merged.
     #[test]
     fn merged_on_the_remote_base_is_merged() {
         let d = repo("remote-base");

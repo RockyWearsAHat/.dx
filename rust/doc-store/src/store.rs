@@ -144,8 +144,8 @@ pub struct SyncReport {
     pub restored: Vec<String>,
     /// Documents whose pointer names a version no pack holds, restored from the version the
     /// pack does hold under the same path — an older one, and the pointer now names it.
-    /// Reported apart from `restored`, because the committed version is lost (onebit-core's
-    /// index.dx: its pointer was committed without the pack that carries it).
+    /// Reported apart from `restored`, because the committed version is lost (a pointer
+    /// committed without the pack that carries it).
     pub replaced: Vec<String>,
     /// Pack documents left out because git deleted their pointer
     /// ([`crate::git::deleted_from_git`]): restoring them resurrected retired documents.
@@ -1671,7 +1671,7 @@ mod tests {
         assert_eq!(store.source("notes.dx").expect("restored"), NOTES);
     }
 
-    /// A fresh onebit-core worktree brought back seven documents `git rm` had retired
+    /// A fresh worktree brought back seven documents `git rm` had retired
     /// (ARCHITECTURE.dx, plans/*.dx), because the committed pack still carried them; and it
     /// rewrote index.dx's pointer to an older version with nothing but "restored" to say so.
     #[test]

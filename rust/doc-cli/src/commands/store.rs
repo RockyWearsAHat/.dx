@@ -496,8 +496,8 @@ pub fn ensure_git_ready(root: &Path) -> Vec<String> {
 /// `repoint` (only `dx git-setup`, run on purpose) points the diff and merge drivers at this
 /// binary even when they already name another dx on disk. The automatic path never does: the
 /// config is shared by every checkout of the repository, and a test build run once in a
-/// worktree used to repoint all of them at itself (onebit-core's merge driver at a sara-wt
-/// debug build that is deleted with its worktree).
+/// worktree used to repoint all of them at itself (every checkout's merge driver at a debug
+/// build that is deleted with its worktree).
 fn prepare_git(root: &Path, repoint: bool) -> Vec<String> {
     let mut wrote = Vec::new();
     // A tracked file that is absent on disk was excluded by a sparse checkout (skip-worktree).
@@ -1167,7 +1167,7 @@ mod tests {
         assert_eq!(attributes, attributes_again);
     }
 
-    /// A save from a worktree's debug build repointed onebit-core's shared merge driver at
+    /// A save from a worktree's debug build repointed a repository's shared merge driver at
     /// itself; only `dx git-setup`, run on purpose, may move a driver that works.
     #[test]
     fn a_save_keeps_a_working_driver_and_git_setup_repoints_it() {

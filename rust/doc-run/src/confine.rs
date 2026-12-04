@@ -949,7 +949,7 @@ mod tests {
                 "profile must not grant the whole temp dir {temp}: {profile}"
             );
             // xcrun stats the directory before creating its cache file: without this every
-            // cc in a block printed "couldn't create cache file" (onebit-core's build gate).
+            // cc in a block printed "couldn't create cache file" (a C project's build gate).
             assert!(
                 profile.contains(&format!(
                     "(allow file-read-metadata (literal {}))",

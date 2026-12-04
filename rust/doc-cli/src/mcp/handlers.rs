@@ -540,7 +540,7 @@ const WORKTREE_NOTE: &str = "This repository has other checkouts. A relative pat
     checkout that never merges with it.";
 
 /// How many other checkouts a listing names. The note's rule (pass an absolute path) holds for
-/// every one of them; the names are a reminder, and onebit-core's 130 cost more than its documents.
+/// every one of them; the names are a reminder, and 130 of them cost more than the documents.
 const WORKTREES_SHOWN: usize = 12;
 
 /// The checkouts a person or agent could be working in: not the ones git keeps inside its own
@@ -607,8 +607,8 @@ fn list(args: &Value, root: &Path) -> ToolResult {
         })
         .collect();
     // A project whose documents exist but do not resolve has documents: offering to scaffold
-    // index.dx there invites writing over the one it has (onebit-core's, whose committed
-    // version is in no pack, listed as unresolved beside that offer).
+    // index.dx there invites writing over the one it has (one whose committed version
+    // is in no pack, listed as unresolved beside that offer).
     let none_yet = documents.is_empty() && listing.unresolved.is_empty();
     let mut answer = json!({
         "workspace": directory.display().to_string(),
@@ -1502,14 +1502,14 @@ mod tests {
         );
     }
 
-    /// onebit-core's listing named 130 checkouts, 100 of them dx live's own under `.git/`.
+    /// A listing named 130 checkouts, 100 of them dx live's own under `.git/`.
     #[test]
     fn a_listing_names_no_checkout_inside_the_git_directory() {
         let named = checkouts_to_name(vec![
             PathBuf::from("/r/.git/dx-live/wt/main"),
-            PathBuf::from("/home/me/.sara-wt/fix"),
+            PathBuf::from("/home/me/work/fix"),
         ]);
-        assert_eq!(named, vec![PathBuf::from("/home/me/.sara-wt/fix")]);
+        assert_eq!(named, vec![PathBuf::from("/home/me/work/fix")]);
     }
 
     #[test]

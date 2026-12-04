@@ -263,7 +263,7 @@ fn refresh_internal(
     }
 
     // Only a branch materialized this pass keeps its checkout (and its build target): a merged,
-    // conflicted or deleted branch's copy is dead weight (onebit-core: 96 copies, 2.4 GB).
+    // conflicted or deleted branch's copy is dead weight (one repository held 96 such copies, 2.4 GB).
     let mut keep: Vec<String> = branches
         .iter()
         .filter(|b| b.checkout.is_some())
