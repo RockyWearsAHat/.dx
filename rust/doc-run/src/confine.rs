@@ -354,12 +354,21 @@ fn seatbelt_profile(grant: &Grant) -> String {
     }
 
     // xcrun keeps its lookup cache as `xcrun_db*` files directly in the per-user temp dir;
-    // those files, and nothing else in that directory, are readable.
+    // those files, and nothing else in that directory, are readable. The directory itself
+    // must be stat-able as a named directory (its contents stay dark): xcrun stats it before
+    // it creates a cache file, and without that every cc/c++ in a block printed
+    // "couldn't create cache file ... xcrun_db-…" on every call.
     #[cfg(target_os = "macos")]
-    let xcrun_db = macos_temp_dir().map(|temp| xcrun_db_regex(&temp));
+    let temp_dir = macos_temp_dir();
     #[cfg(target_os = "macos")]
-    if let Some(xcrun_db) = &xcrun_db {
+    let xcrun_db = temp_dir.as_deref().map(xcrun_db_regex);
+    #[cfg(target_os = "macos")]
+    if let (Some(temp), Some(xcrun_db)) = (&temp_dir, &xcrun_db) {
         rules.push(format!("(allow file-read* {xcrun_db})"));
+        rules.push(format!(
+            "(allow file-read-metadata (literal {}))",
+            quote(temp)
+        ));
     }
 
     if let Some(denied) = secret_subpaths() {
@@ -938,6 +947,15 @@ mod tests {
             assert!(
                 !profile.contains(&format!("(subpath {})", quote(&temp))),
                 "profile must not grant the whole temp dir {temp}: {profile}"
+            );
+            // xcrun stats the directory before creating its cache file: without this every
+            // cc in a block printed "couldn't create cache file" (onebit-core's build gate).
+            assert!(
+                profile.contains(&format!(
+                    "(allow file-read-metadata (literal {}))",
+                    quote(&temp)
+                )),
+                "profile must let xcrun stat the temp dir {temp}: {profile}"
             );
         }
 

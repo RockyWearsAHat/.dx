@@ -538,6 +538,19 @@ const WORKTREE_NOTE: &str = "This repository has other checkouts. A relative pat
     trees below, pass an absolute path (or `directory`), or a branch's findings land in a \
     checkout that never merges with it.";
 
+/// How many other checkouts a listing names. The note's rule (pass an absolute path) holds for
+/// every one of them; the names are a reminder, and onebit-core's 130 cost more than its documents.
+const WORKTREES_SHOWN: usize = 12;
+
+/// The checkouts a person or agent could be working in: not the ones git keeps inside its own
+/// directory (`.git/dx-live/wt/<branch>`, the live daemon's), which nobody edits.
+fn checkouts_to_name(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|path| !path.components().any(|part| part.as_os_str() == ".git"))
+        .collect()
+}
+
 /// `dx_list` — every document in a directory, unresolvable ones named rather than hidden.
 fn list(args: &Value, root: &Path) -> ToolResult {
     let directory = directory_arg(args, root);
@@ -561,15 +574,17 @@ fn list(args: &Value, root: &Path) -> ToolResult {
     if none_yet {
         answer["offer"] = json!(INDEX_OFFER);
     }
-    let elsewhere = doc_store::git::linked_worktrees(&directory);
+    let elsewhere = checkouts_to_name(doc_store::git::linked_worktrees(&directory));
     if !elsewhere.is_empty() {
-        answer["worktrees"] = json!({
-            "note": WORKTREE_NOTE,
-            "paths": elsewhere
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>(),
-        });
+        let shown: Vec<String> = elsewhere
+            .iter()
+            .take(WORKTREES_SHOWN)
+            .map(|path| path.display().to_string())
+            .collect();
+        answer["worktrees"] = json!({ "note": WORKTREE_NOTE, "paths": shown });
+        if elsewhere.len() > WORKTREES_SHOWN {
+            answer["worktrees"]["more"] = json!(elsewhere.len() - WORKTREES_SHOWN);
+        }
     }
     if !listing.unresolved.is_empty() {
         answer["unresolved"] = listing
@@ -1422,6 +1437,16 @@ fn json_content(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// onebit-core's listing named 130 checkouts, 100 of them dx live's own under `.git/`.
+    #[test]
+    fn a_listing_names_no_checkout_inside_the_git_directory() {
+        let named = checkouts_to_name(vec![
+            PathBuf::from("/r/.git/dx-live/wt/main"),
+            PathBuf::from("/home/me/.sara-wt/fix"),
+        ]);
+        assert_eq!(named, vec![PathBuf::from("/home/me/.sara-wt/fix")]);
+    }
 
     #[test]
     fn dx_live_names_the_branch_of_a_temp_repo() {

@@ -26,7 +26,6 @@ use std::path::{Path, PathBuf};
 use doc_core::format::parse;
 use doc_core::model::Document;
 use doc_core::resolve::Resolver;
-use doc_core::source_index::SourceIndex;
 use doc_store::{pack, stub, Stats, Store, StoreError, SyncReport};
 
 /// Markers that identify a workspace root, in the order they are trusted.
@@ -465,7 +464,9 @@ impl Resolver for FolderResolver {
             return None;
         }
         let mut files = Vec::new();
-        collect_tree(&root, path, &mut files);
+        let own_folder = path == ".";
+        let prefix = if own_folder { "" } else { path };
+        collect_tree(&root, prefix, own_folder, &mut files);
         files.sort();
         Some(files)
     }
@@ -482,7 +483,10 @@ impl Resolver for FolderResolver {
 /// inside invalid-UTF-8 runs that lossy conversion collapses to identical replacement
 /// characters — which is how a rebuilt wasm engine once slipped past a gate that
 /// declared its folder with `reads=`.
-fn collect_tree(dir: &Path, prefix: &str, files: &mut Vec<(String, String)>) {
+///
+/// `skip_documents` (a `reads=.`, the document's own folder) leaves `.dx` files out: the
+/// gate's own document is one of them, and every output a run folds into it would stale it.
+fn collect_tree(dir: &Path, prefix: &str, skip_documents: bool, files: &mut Vec<(String, String)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -492,11 +496,17 @@ fn collect_tree(dir: &Path, prefix: &str, files: &mut Vec<(String, String)>) {
             continue;
         }
         let path = entry.path();
-        let held = format!("{prefix}/{name}");
+        let held = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
         if path.is_dir() {
             if name != "target" && name != "node_modules" {
-                collect_tree(&path, &held, files);
+                collect_tree(&path, &held, skip_documents, files);
             }
+        } else if skip_documents && name.ends_with(".dx") {
+            // Named as a file when a gate reads one: see `Resolver::files_under`.
         } else if let Ok(bytes) = fs::read(&path) {
             let content = String::from_utf8(bytes)
                 .unwrap_or_else(|raw| doc_core::digest::sha256_hex(raw.as_bytes()));
@@ -1309,16 +1319,12 @@ pub struct Hit {
 /// Complexity: `O(n)` in the bytes of the project's documents and source files.
 pub fn search(directory: &Path, query: &str, limit: usize) -> Result<Vec<Hit>, String> {
     let mut documents = load_all(directory)?.documents;
-
-    // Try to use source index if available and fresh; fall back to full scan if stale.
-    let source_docs = if let Some(index) = load_source_index(directory) {
-        build_source_corpus_from_index(directory, &index)
-    } else {
-        eprintln!("source index stale, rescanning");
-        source_corpus(directory)
-    };
-
-    documents.extend(source_docs);
+    // The source side is always the walk of the tree as it stands (plus a sparse worktree's
+    // files from git). `.doc/source_index` is not consulted: it lists every file `dx sync` saw,
+    // `.dx` pointers and data files included, and is as old as the last sync. Read through it,
+    // a document's pointer line shadowed the document itself (a hit with no answering block),
+    // source paths came back with `.dx` appended, and a file added since the sync was unsearchable.
+    documents.extend(source_corpus(directory));
     // Tokenising is the expensive half of a search, and it is per-document work: index the
     // slices in parallel and join them (`SearchIndex::merge`). The join is order-preserving,
     // so the ranking is the ranking a single thread would have produced.
@@ -1446,60 +1452,6 @@ fn drop_noise(ranked: Vec<Hit>) -> Vec<Hit> {
         .collect()
 }
 
-/// Load source index from `.doc/source_index` if it exists.
-fn load_source_index(root: &Path) -> Option<SourceIndex> {
-    let index_path = root.join(".doc").join("source_index");
-    let bytes = fs::read(&index_path).ok()?;
-    SourceIndex::from_bytes(&bytes).ok()
-}
-
-/// Build source corpus from index metadata, reading and parsing files at known paths.
-///
-/// Assumes all files in the index still exist and have not been modified.
-fn build_source_corpus_from_index(root: &Path, index: &SourceIndex) -> Vec<Loaded> {
-    let relatives: Vec<String> = index
-        .metadata_iter()
-        .map(|(relative, _)| relative.clone())
-        .collect();
-    let paths: Vec<PathBuf> = relatives
-        .iter()
-        .map(|relative| root.join(relative))
-        .collect();
-
-    let mut loaded: Vec<Loaded> = in_parallel(&paths, |path| {
-        let relative = relative_of(root, path);
-        let text = fs::read_to_string(path).ok()?;
-        let document = doc_core::search::source_document(&relative, &text);
-        (!document.blocks.is_empty()).then(|| Loaded {
-            path: path.to_path_buf(),
-            relative,
-            document,
-        })
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-
-    // Indexed but not on disk: a sparse worktree's tracked files. Their text is in git.
-    let missing: Vec<String> = relatives
-        .into_iter()
-        .zip(&paths)
-        .filter(|(_, path)| !path.exists())
-        .map(|(relative, _)| relative)
-        .collect();
-    for (relative, text) in index_blobs(root, &missing) {
-        let document = doc_core::search::source_document(&relative, &text);
-        if !document.blocks.is_empty() {
-            loaded.push(Loaded {
-                path: root.join(&relative),
-                relative,
-                document,
-            });
-        }
-    }
-    loaded
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1589,6 +1541,26 @@ mod tests {
             "a file is not a folder"
         );
         assert!(resolver.files_under("gone").is_none());
+    }
+
+    /// A gate beside its sources (onebit-core's tools/cpuevo/lim.dx) reads `.`: the files come
+    /// back as they are named beside the document, and the documents there are left out, or
+    /// the gate's own document, rewritten by every run it folds, would stale it forever.
+    #[test]
+    fn a_read_of_the_document_s_own_folder_names_its_sources_and_leaves_documents_out() {
+        let root = scratch("own-folder-read");
+        fs::create_dir_all(root.join("build")).expect("dirs");
+        fs::write(root.join("build.sh"), "cc").expect("write");
+        fs::write(root.join("build/out"), "o").expect("write");
+        fs::write(root.join("lim.dx"), NOTES).expect("write");
+        let resolver = FolderResolver {
+            folder: root.clone(),
+        };
+        let files = resolver.files_under(".").expect("the own folder answers");
+        let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["build.sh", "build/out"]);
+        assert_eq!(doc_core::resolve::confined_with_parent_refs("."), Some("."));
+        assert_eq!(doc_core::resolve::confined_with_parent_refs("a/./b"), None);
     }
 
     #[test]
@@ -1822,6 +1794,65 @@ mod tests {
             hit.block.as_deref().is_some_and(|id| id.starts_with('L')),
             "a source hit names the lines to read, got {:?}",
             hit.block
+        );
+    }
+
+    /// `dx sync` leaves `.doc/source_index` behind, listing every file it saw — `.dx` pointers
+    /// included — as of that sync. Search used to read its source side through that list: in
+    /// onebit-core every source hit came back as `fab_energy.c.dx` (a path no tool can open),
+    /// `index.dx`'s pointer line shadowed the document so its hit carried no block, and a file
+    /// written after the sync was never found.
+    #[test]
+    fn a_synced_source_index_neither_renames_source_nor_shadows_documents() {
+        use doc_core::source_index::{FileMetadata, SourceIndex};
+        let root = scratch("search-synced-index");
+        fs::write(root.join("a.dx"), NOTES).expect("write");
+        fs::write(
+            root.join("energy.c"),
+            "/* metabolism charges every kumquat */\n",
+        )
+        .expect("write");
+        let entry = |path: &str, text: &str| {
+            let metadata = FileMetadata {
+                path: path.to_string(),
+                mtime: 0,
+                content_hash: String::new(),
+            };
+            (metadata, text.to_string())
+        };
+        let index = SourceIndex::build_from(vec![
+            entry("a.dx", "~ dx1 00"),
+            entry("energy.c", "/* metabolism charges every kumquat */"),
+        ])
+        .expect("index");
+        fs::write(root.join(".doc/source_index"), index.to_bytes()).expect("index");
+        fs::write(
+            root.join("late.c"),
+            "/* a quince written after the sync */\n",
+        )
+        .expect("write");
+
+        let hits = search(&root, "kumquat", 5).expect("search");
+        assert_eq!(
+            hits[0].document.relative, "energy.c",
+            "the source path as it is on disk"
+        );
+
+        let hits = search(&root, "kubernetes scheduling", 5).expect("search");
+        let document = hits
+            .iter()
+            .find(|hit| hit.document.relative == "a.dx")
+            .expect("the document is found");
+        assert_eq!(
+            document.block.as_deref(),
+            Some("p"),
+            "the hit carries its answering block"
+        );
+
+        let hits = search(&root, "quince", 5).expect("search");
+        assert!(
+            hits.iter().any(|hit| hit.document.relative == "late.c"),
+            "a file newer than the sync"
         );
     }
 

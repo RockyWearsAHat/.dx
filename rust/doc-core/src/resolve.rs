@@ -69,7 +69,12 @@ pub trait Resolver {
     ///
     /// Hidden entries and the caches a build regenerates (`target`, `node_modules`) are
     /// left out: an input tree is its sources, and a folder that changes on every run
-    /// would keep its own verdict permanently stale. Bytes that are not UTF-8 arrive
+    /// would keep its own verdict permanently stale. `.` is the document's own folder: its
+    /// files come back with bare relative paths (`build.sh`, not `./build.sh`) and without
+    /// its `.dx` documents, for the same reason — the gate's own document is one of them,
+    /// and every output the run folds into it would stale the gate. A gate that reads a
+    /// document beside it names it as a file.
+    /// Bytes that are not UTF-8 arrive
     /// lossily decoded, which loses nothing for the one thing this feeds — a fingerprint.
     ///
     /// Defaulted to `None` so hosts that cannot walk a folder keep working unchanged;
@@ -295,8 +300,14 @@ pub fn confined(path: &str) -> Option<&str> {
 /// Used for `reads=` declarations, which can reference files outside the document folder
 /// as long as they stay within the repository scope. Other constraints are the same as
 /// [`confined`]: no absolute paths, no escape sequences, no control characters.
+///
+/// `.` alone names the document's own folder: a gate kept beside the sources it tests
+/// declares them as `reads=.` (a `.` inside a longer path stays refused).
 pub fn confined_with_parent_refs(path: &str) -> Option<&str> {
     let path = path.trim();
+    if path == "." {
+        return Some(path);
+    }
     let path = path.strip_prefix("./").unwrap_or(path);
     if path.is_empty() || path.starts_with(['/', '\\', '~']) {
         return None;
