@@ -27,7 +27,10 @@ fn project_dir(directory: &Path) -> Option<PathBuf> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let dir = PathBuf::from(home).join(".claude").join("projects").join(key);
+    let dir = PathBuf::from(home)
+        .join(".claude")
+        .join("projects")
+        .join(key);
     dir.is_dir().then_some(dir)
 }
 
@@ -59,7 +62,10 @@ fn turn(line: &str) -> Option<(String, String, String)> {
             .join("\n"),
         _ => return None,
     };
-    let time = value.get("timestamp").and_then(|t| t.as_str()).unwrap_or("");
+    let time = value
+        .get("timestamp")
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
     (!text.trim().is_empty()).then(|| (role.to_string(), time.to_string(), text))
 }
 
@@ -81,7 +87,10 @@ fn parsed(file: &Path, cache: &Path) -> Parsed {
     };
     // Only whole lines: a session being written ends mid-line until its next flush.
     let fresh = &bytes[state.offset as usize..];
-    let whole = fresh.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+    let whole = fresh
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |at| at + 1);
     for line in String::from_utf8_lossy(&fresh[..whole]).lines() {
         state.lines += 1;
         if let Some((role, time, text)) = turn(line) {
@@ -110,21 +119,43 @@ pub fn corpus(directory: &Path) -> Vec<Loaded> {
         if path.extension().is_some_and(|e| e == "jsonl") {
             sessions.push(path);
         } else if path.is_dir() && entry.file_name() == "memory" {
-            notes.extend(fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.path()));
+            notes.extend(
+                fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path()),
+            );
         } else if path.is_dir() {
             let agents = path.join("subagents");
-            sessions.extend(fs::read_dir(agents).into_iter().flatten().flatten().map(|e| e.path()));
+            sessions.extend(
+                fs::read_dir(agents)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path()),
+            );
         }
     }
     let mut corpus = Vec::new();
-    for note in notes.into_iter().filter(|p| p.extension().is_some_and(|e| e == "md")) {
+    for note in notes
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "md"))
+    {
         if let Ok(text) = fs::read_to_string(&note) {
             let relative = note.to_string_lossy().into_owned();
             let document = doc_core::search::source_document(&relative, &text);
-            corpus.push(Loaded { path: note, relative, document });
+            corpus.push(Loaded {
+                path: note,
+                relative,
+                document,
+            });
         }
     }
-    for session in sessions.into_iter().filter(|p| p.extension().is_some_and(|e| e == "jsonl")) {
+    for session in sessions
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+    {
         let state = parsed(&session, &cache);
         if state.turns.is_empty() {
             continue;
@@ -141,11 +172,18 @@ pub fn corpus(directory: &Path) -> Vec<Loaded> {
             })
             .collect();
         let document = Document {
-            title: format!("chat {}", session.file_stem().unwrap_or_default().to_string_lossy()),
+            title: format!(
+                "chat {}",
+                session.file_stem().unwrap_or_default().to_string_lossy()
+            ),
             blocks,
             ..Document::default()
         };
-        corpus.push(Loaded { path: session, relative, document });
+        corpus.push(Loaded {
+            path: session,
+            relative,
+            document,
+        });
     }
     corpus
 }

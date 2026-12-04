@@ -1063,7 +1063,13 @@ fn git_listed_files(directory: &Path) -> Option<Vec<PathBuf>> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(directory)
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .stdin(std::process::Stdio::null())
         .output()
         .ok()
@@ -1074,7 +1080,9 @@ fn git_listed_files(directory: &Path) -> Option<Vec<PathBuf>> {
             .split('\0')
             .filter(|relative| !relative.is_empty() && searchable_path(relative))
             .map(|relative| directory.join(relative))
-            .filter(|path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES))
+            .filter(|path| {
+                fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES)
+            })
             .collect(),
     )
 }
@@ -1351,8 +1359,11 @@ pub fn search(directory: &Path, query: &str, limit: usize) -> Result<Vec<Hit>, S
     // `.doc/search-also` (one path a line): one query covers decisions, docs and code.
     documents.extend(crate::chat::corpus(directory));
     for also in also_roots(directory) {
-        let mut more = load_all(&also).map(|listing| listing.documents).unwrap_or_default();
+        let mut more = load_all(&also)
+            .map(|listing| listing.documents)
+            .unwrap_or_default();
         more.extend(source_corpus(&also));
+        more.extend(crate::chat::corpus(&also));
         for loaded in &mut more {
             loaded.relative = also.join(&loaded.relative).to_string_lossy().into_owned();
         }
@@ -1381,15 +1392,21 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
                 continue;
             }
             let title = format!("{} {heading}", loaded.document.title);
-            let unit = Document { title, blocks: vec![block.clone()], ..Document::default() };
+            let unit = Document {
+                title,
+                blocks: vec![block.clone()],
+                ..Document::default()
+            };
             units.push((format!("{}{SEP}{}", loaded.relative, block.id), unit));
         }
     }
     let index = doc_core::search::SearchIndex::merge(in_parallel(&units, |(key, unit)| {
         doc_core::search::build_index([(key.as_str(), unit)])
     }));
-    let by_path: HashMap<&str, &Loaded> =
-        documents.iter().map(|loaded| (loaded.relative.as_str(), loaded)).collect();
+    let by_path: HashMap<&str, &Loaded> = documents
+        .iter()
+        .map(|loaded| (loaded.relative.as_str(), loaded))
+        .collect();
     let mut seen = std::collections::HashSet::new();
     let mut taken = [0usize; 2];
     index
@@ -1414,14 +1431,21 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
 /// The folders `directory/.doc/search-also` names, one a line (`~/` is the home folder), that
 /// exist and are not `directory` itself.
 fn also_roots(directory: &Path) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     fs::read_to_string(directory.join(".doc").join("search-also"))
         .unwrap_or_default()
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| line.strip_prefix("~/").map_or_else(|| PathBuf::from(line), |rest| home.join(rest)))
-        .filter(|path| path.is_dir() && fs::canonicalize(path).ok() != fs::canonicalize(directory).ok())
+        .map(|line| {
+            line.strip_prefix("~/")
+                .map_or_else(|| PathBuf::from(line), |rest| home.join(rest))
+        })
+        .filter(|path| {
+            path.is_dir() && fs::canonicalize(path).ok() != fs::canonicalize(directory).ok()
+        })
         .collect()
 }
 

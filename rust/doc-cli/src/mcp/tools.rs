@@ -534,8 +534,11 @@ fn board_tool() -> Value {
                 "board": { "type": "string", "description": "Id of the `::board` block." },
                 "action": {
                     "type": "string",
-                    "enum": ["place", "arrange", "detach", "link", "unlink"],
-                    "description": "place: move/add/resize one node, settling the board \
+                    "enum": ["place", "arrange", "detach", "link", "unlink", "neighbours"],
+                    "description": "neighbours: read only — the nodes `node` links to and \
+                                    from on the document's boards, each with its text (a \
+                                    graph walk: call again on a neighbour). place: \
+                                    move/add/resize one node, settling the board \
                                     afterwards. arrange: place several nodes in one call \
                                     (needs `placements`), settled once at the end. detach: \
                                     remove a node, its edges, and its block if the block \

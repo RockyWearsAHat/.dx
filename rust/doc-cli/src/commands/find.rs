@@ -63,7 +63,10 @@ pub fn run_search(args: &Args) -> Result<String, String> {
         for hit in &hits {
             let text = hit.block.as_deref().and_then(|id| {
                 let scoped = doc_core::render::section(&hit.document.document, id)?;
-                Some(doc_core::render::text(&scoped, &doc_core::render::TextOptions::default()))
+                Some(doc_core::render::text(
+                    &scoped,
+                    &doc_core::render::TextOptions::default(),
+                ))
             });
             let line = serde_json::json!({
                 "path": hit.document.relative, "block": hit.block, "score": hit.score, "text": text,

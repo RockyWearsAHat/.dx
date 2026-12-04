@@ -569,6 +569,28 @@ fn run_args(args: &Value) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
+/// The nodes `node` links to and from on a document's boards, each with its block's text.
+fn neighbours(document: &Document, node: &str) -> ToolResult {
+    let text_of = |id: &str| {
+        document
+            .blocks
+            .iter()
+            .find(|block| block.id == id)
+            .map_or_else(String::new, |block| block.text.clone())
+    };
+    let linked: Vec<Value> = doc_core::render::board_edges(document)
+        .into_iter()
+        .filter_map(|(from, to)| match (from == node, to == node) {
+            (true, _) => Some(json!({ "direction": "to", "node": to, "text": text_of(&to) })),
+            (_, true) => Some(json!({ "direction": "from", "node": from, "text": text_of(&from) })),
+            _ => None,
+        })
+        .collect();
+    Ok(vec![json_content(
+        &json!({ "node": node, "text": text_of(node), "neighbours": linked }),
+    )])
+}
+
 /// `dx_list` — every document in a directory, unresolvable ones named rather than hidden.
 fn list(args: &Value, root: &Path) -> ToolResult {
     let directory = directory_arg(args, root);
@@ -957,6 +979,9 @@ fn board(args: &Value, root: &Path) -> ToolResult {
     let board_id = required(args, "board")?;
     let action = required(args, "action")?;
     let source = workspace::read(&path)?;
+    if action == "neighbours" {
+        return neighbours(&parse(&source), required(args, "node")?);
+    }
 
     let (updated, message) = match action {
         "place" => {
@@ -1462,6 +1487,20 @@ fn json_content(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A graph walk over a board: a node's links both ways, with the text a reader needs.
+    #[test]
+    fn neighbours_walk_a_board_both_ways() {
+        let document = parse(
+            "::mermaid id=g\nflowchart LR\n  a[ruling] --> b[module]\n  c[test] --> b\n::end\n",
+        );
+        let out = neighbours(&document, "g-b").expect("reads");
+        let text = out[0]["text"].as_str().expect("json").to_string();
+        assert!(
+            text.contains("\"g-a\"") && text.contains("ruling") && text.contains("\"from\""),
+            "{text}"
+        );
+    }
 
     /// onebit-core's listing named 130 checkouts, 100 of them dx live's own under `.git/`.
     #[test]
