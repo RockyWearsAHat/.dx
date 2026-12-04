@@ -168,6 +168,23 @@ pub struct RunOptions {
     /// an action, not a verdict: its blocks execute even when their fingerprint is unchanged
     /// (approval still applies). How ops.dx takes `deploy EXE CARD` in one call.
     pub args: Vec<(String, String)>,
+    /// Who asked for this run, which decides whether a `confine=host` block may execute.
+    pub trigger: Trigger,
+}
+
+/// Who asked for a run. A `confine=host` block can touch anything the reader can (a deploy,
+/// a probe on a live machine), so only a person's or agent's explicit run executes it as an
+/// action. A read's refresh never executes one; dx live executes one only when it declares
+/// `reads=`, which makes it a gate over its inputs rather than an operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Trigger {
+    /// `dx run`, `dx_run`, an edit through an editing surface.
+    #[default]
+    Explicit,
+    /// The refresh a read (`dx_source`, `dx_read`) performs.
+    Read,
+    /// dx live's runner over a checkout.
+    Live,
 }
 
 impl Default for RunOptions {
@@ -185,6 +202,7 @@ impl Default for RunOptions {
             jobs: None,
             unset_env: Vec::new(),
             args: Vec::new(),
+            trigger: Trigger::Explicit,
         }
     }
 }
@@ -662,6 +680,13 @@ fn prepare<'a>(
             return None;
         }
     };
+    // Left exactly as recorded: an operation on the host runs only when it is asked for.
+    if host
+        && (options.trigger == Trigger::Read
+            || (options.trigger == Trigger::Live && block.reads.trim().is_empty()))
+    {
+        return None;
+    }
     // Approval names the *declared* paths, never a directory's current expansion —
     // a file appearing under a declared folder is new data, not a new power.
     let read_paths = match declared_read_paths(&block.reads) {
@@ -2009,6 +2034,43 @@ mod tests {
         let again = run_document(&first.source, &options, &resolve::Nowhere).expect("runs");
         assert_eq!(again.runs[0].status, "ok", "{:?}", again.runs);
         assert!(run_arg("NO-PE", "x").is_err());
+    }
+
+    /// Reading ops.dx re-ran its approved deploy and probe blocks on a live machine. A read
+    /// never executes a host block; dx live executes one only when it is a gate (reads=).
+    #[test]
+    fn only_an_explicit_run_executes_a_host_operation() {
+        let operation = "::code id=op lang=sh run confine=host\necho deployed\n::end\n";
+        let gate = "::code id=g lang=sh run confine=host reads=x\necho gated\n::end\n";
+        let mut options = gate_options("host-trigger");
+        std::fs::write(options.document_dir.join("x"), "x").expect("input");
+        options.approve = true;
+        let folder = Folder(options.document_dir.clone());
+        for trigger in [Trigger::Read, Trigger::Live] {
+            options.trigger = trigger;
+            let report = run_document(operation, &options, &folder).expect("runs");
+            assert!(
+                report.runs.is_empty() && !report.changed,
+                "{trigger:?}: {:?}",
+                report.runs
+            );
+        }
+        let report = run_document(gate, &options, &folder).expect("runs");
+        assert_eq!(
+            report.runs[0].status, "ok",
+            "live runs a host gate: {:?}",
+            report.runs
+        );
+        options.trigger = Trigger::Read;
+        let report = run_document(gate, &options, &folder).expect("runs");
+        assert!(
+            report.runs.is_empty(),
+            "a read runs no host block: {:?}",
+            report.runs
+        );
+        options.trigger = Trigger::Explicit;
+        let report = run_document(operation, &options, &folder).expect("runs");
+        assert_eq!(report.runs[0].status, "ok", "{:?}", report.runs);
     }
 
     #[test]

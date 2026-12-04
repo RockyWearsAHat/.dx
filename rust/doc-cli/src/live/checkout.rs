@@ -250,6 +250,7 @@ fn live_options(path: &Path) -> RunOptions {
         default_timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECONDS),
         jobs: Some(1),
         unset_env: unset_for(std::env::var("DX_KEEP_TARGET_DIR").ok().as_deref()),
+        trigger: doc_run::Trigger::Live,
         ..RunOptions::default()
     }
 }

@@ -72,6 +72,7 @@ fn refresh_outputs(args: &Value, root: &Path, cache_root: &Path) -> Option<Strin
         &RunOptions {
             document_dir: workspace::document_dir(&path),
             cache_root: cache_root.to_path_buf(),
+            trigger: doc_run::Trigger::Read,
             ..RunOptions::default()
         },
         &workspace::resolver_for(&path),
@@ -915,7 +916,10 @@ fn edit_in(args: &Value, root: &Path, cache_root: PathBuf) -> ToolResult {
         content.push(text_content(&warning));
     }
 
-    if runnable && boolean_or(args, "run", true) {
+    // An edit runs what it changed, except an operation on the host (`confine=host`): editing
+    // a deploy is not a request to deploy. It is approved as typed; dx_run executes it.
+    let on_host = index.is_some_and(|at| document.blocks[at].confine.trim() == "host");
+    if runnable && !on_host && boolean_or(args, "run", true) {
         let run_args = json!({
             "path": path.to_string_lossy(),
             "block": focus,
