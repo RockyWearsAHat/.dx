@@ -88,7 +88,10 @@ pub fn dir(repo: &Path) -> PathBuf {
     }
 }
 
-/// The base branch to use when none was given: `main`, else `master`, else the current one.
+/// The base branch to use when none was given: `main`, else `master`, else the current one —
+/// or a remote's copy of it (`origin/main`) when the local branch is behind it, because a
+/// repository integrated by pushing from worktrees leaves its local base stale and every
+/// branch would read as unmerged against it.
 pub fn default_base(repo: &Path) -> String {
     for name in ["main", "master"] {
         if git(
@@ -100,10 +103,24 @@ pub fn default_base(repo: &Path) -> String {
                 &format!("refs/heads/{name}"),
             ],
         )
-        .is_ok()
+        .is_err()
         {
-            return name.to_string();
+            continue;
         }
+        let remotes = git(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)",
+                &format!("refs/remotes/*/{name}"),
+            ],
+        )
+        .unwrap_or_default();
+        let newer = remotes.lines().find(|remote| {
+            git(repo, &["merge-base", "--is-ancestor", name, remote]).is_ok()
+                && git(repo, &["merge-base", "--is-ancestor", remote, name]).is_err()
+        });
+        return newer.unwrap_or(name).to_string();
     }
     git(repo, &["symbolic-ref", "--short", "HEAD"])
         .map(|s| s.trim().to_string())
@@ -166,7 +183,7 @@ fn refresh_internal(
         .map_or_else(|| repo.to_path_buf(), |(p, _)| PathBuf::from(p));
     let base_sha = git(
         repo,
-        &["rev-parse", "--verify", &format!("refs/heads/{base}")],
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
     )
     .map_err(|_| format!("base branch `{base}` does not exist in {}", repo.display()))?
     .trim()
@@ -555,6 +572,50 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn the_default_base_is_a_remote_copy_ahead_of_the_local_one() {
+        let repo = std::env::temp_dir().join(format!("dxlive-remote-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "a",
+            ],
+            &["update-ref", "refs/remotes/forge/main", "HEAD"],
+        ] {
+            git(&repo, args).unwrap();
+        }
+        assert_eq!(default_base(&repo), "main", "level: the local branch");
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "b",
+            ],
+        )
+        .unwrap();
+        git(&repo, &["update-ref", "refs/remotes/forge/main", "HEAD"]).unwrap();
+        git(&repo, &["reset", "-q", "--hard", "HEAD~1"]).unwrap();
+        assert_eq!(default_base(&repo), "forge/main", "the remote is ahead");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
