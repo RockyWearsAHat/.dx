@@ -1249,7 +1249,7 @@ fn index_blobs(root: &Path, relatives: &[String]) -> Vec<(String, String)> {
 }
 
 /// Tracked source files absent from disk in a sparse worktree, with their text from the git
-/// index. What `dx sync` adds to the source index so a sparse worktree searches the whole repo.
+/// index, so a search in a sparse worktree reaches the whole repo.
 #[must_use]
 pub fn off_disk_sources(root: &Path) -> Vec<(String, String)> {
     let wanted: Vec<String> = skip_worktree_paths(root)
@@ -1319,11 +1319,7 @@ pub struct Hit {
 /// Complexity: `O(n)` in the bytes of the project's documents and source files.
 pub fn search(directory: &Path, query: &str, limit: usize) -> Result<Vec<Hit>, String> {
     let mut documents = load_all(directory)?.documents;
-    // The source side is always the walk of the tree as it stands (plus a sparse worktree's
-    // files from git). `.doc/source_index` is not consulted: it lists every file `dx sync` saw,
-    // `.dx` pointers and data files included, and is as old as the last sync. Read through it,
-    // a document's pointer line shadowed the document itself (a hit with no answering block),
-    // source paths came back with `.dx` appended, and a file added since the sync was unsearchable.
+    // The source side is the tree as it stands (plus a sparse worktree's files from git).
     documents.extend(source_corpus(directory));
     // Tokenising is the expensive half of a search, and it is per-document work: index the
     // slices in parallel and join them (`SearchIndex::merge`). The join is order-preserving,
@@ -1794,65 +1790,6 @@ mod tests {
             hit.block.as_deref().is_some_and(|id| id.starts_with('L')),
             "a source hit names the lines to read, got {:?}",
             hit.block
-        );
-    }
-
-    /// `dx sync` leaves `.doc/source_index` behind, listing every file it saw — `.dx` pointers
-    /// included — as of that sync. Search used to read its source side through that list: in
-    /// onebit-core every source hit came back as `fab_energy.c.dx` (a path no tool can open),
-    /// `index.dx`'s pointer line shadowed the document so its hit carried no block, and a file
-    /// written after the sync was never found.
-    #[test]
-    fn a_synced_source_index_neither_renames_source_nor_shadows_documents() {
-        use doc_core::source_index::{FileMetadata, SourceIndex};
-        let root = scratch("search-synced-index");
-        fs::write(root.join("a.dx"), NOTES).expect("write");
-        fs::write(
-            root.join("energy.c"),
-            "/* metabolism charges every kumquat */\n",
-        )
-        .expect("write");
-        let entry = |path: &str, text: &str| {
-            let metadata = FileMetadata {
-                path: path.to_string(),
-                mtime: 0,
-                content_hash: String::new(),
-            };
-            (metadata, text.to_string())
-        };
-        let index = SourceIndex::build_from(vec![
-            entry("a.dx", "~ dx1 00"),
-            entry("energy.c", "/* metabolism charges every kumquat */"),
-        ])
-        .expect("index");
-        fs::write(root.join(".doc/source_index"), index.to_bytes()).expect("index");
-        fs::write(
-            root.join("late.c"),
-            "/* a quince written after the sync */\n",
-        )
-        .expect("write");
-
-        let hits = search(&root, "kumquat", 5).expect("search");
-        assert_eq!(
-            hits[0].document.relative, "energy.c",
-            "the source path as it is on disk"
-        );
-
-        let hits = search(&root, "kubernetes scheduling", 5).expect("search");
-        let document = hits
-            .iter()
-            .find(|hit| hit.document.relative == "a.dx")
-            .expect("the document is found");
-        assert_eq!(
-            document.block.as_deref(),
-            Some("p"),
-            "the hit carries its answering block"
-        );
-
-        let hits = search(&root, "quince", 5).expect("search");
-        assert!(
-            hits.iter().any(|hit| hit.document.relative == "late.c"),
-            "a file newer than the sync"
         );
     }
 

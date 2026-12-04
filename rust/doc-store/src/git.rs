@@ -71,6 +71,20 @@ pub fn tracks(root: &Path, relative: &str) -> bool {
         && !succeeds(root, &["check-ignore", "-q", "--", relative])
 }
 
+/// Whether git deleted `relative`: the workspace is a repository, git does not track the path,
+/// and does not ignore it (an ignored path is a local scratch document's, kept on purpose).
+///
+/// What a sync asks of a document the committed pack still carries but whose pointer is gone
+/// from the tree: `git rm` of a pointer leaves its content in `.doc/repo.dxcp` until the next
+/// sync in that checkout, and every fresh worktree used to bring it back. Complexity: up to
+/// three short-lived `git` invocations.
+#[must_use]
+pub fn deleted_from_git(root: &Path, relative: &str) -> bool {
+    succeeds(root, &["rev-parse", "--is-inside-work-tree"])
+        && !succeeds(root, &["ls-files", "--error-unmatch", "--", relative])
+        && !succeeds(root, &["check-ignore", "-q", "--", relative])
+}
+
 /// The repository's other working trees, if `root` is a repository that has any.
 ///
 /// `root` itself is never in the list, so a non-empty answer means exactly one thing: this
