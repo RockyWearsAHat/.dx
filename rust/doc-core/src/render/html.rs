@@ -342,6 +342,7 @@ pub(super) fn block_html(
         "code" => code_html(block, &text, options.collapse_code),
         "output" => output_html(block, &text),
         "image" => image_html(block, document, values),
+        "model" => model_html(block, document, values),
         "rule" => format!("<hr{}>", attributes(block, &[])),
         "svg" => {
             let svg = extract_svg(&text);
@@ -674,6 +675,66 @@ fn image_html(block: &Block, document: &Document, values: &Values) -> String {
     )
 }
 
+/// dx's own 3D viewer (render/model_viewer.js): its code, never the document's.
+const MODEL_VIEWER: &str = include_str!("model_viewer.js");
+/// The frame a `::model` is drawn in, in CSS pixels.
+const MODEL_FRAME: (u32, u32) = (720, 440);
+
+/// Render a `::model`: the GLB drawn by dx's viewer, orbited by dragging and zoomed by the wheel.
+///
+/// The frame is `<iframe sandbox="allow-scripts">` and nothing more: an opaque origin, so the viewer
+/// runs but can reach neither this page, the network nor storage. The script in it is dx's own
+/// (`MODEL_VIEWER`); the document contributes only the model's bytes, hydrated into `src` as a
+/// `data:model/gltf-binary` URI and handed to the viewer as a JSON string, never as markup or code.
+/// A model that was not hydrated (no file, too large) shows its sentence in the alt instead.
+fn model_html(block: &Block, document: &Document, values: &Values) -> String {
+    if block.src.is_empty() {
+        return String::new();
+    }
+    let alt = template::interpolate(&block.alt, values);
+    let caption = if alt.is_empty() {
+        String::new()
+    } else {
+        format!("\n<figcaption>{}</figcaption>", inline_html(&alt))
+    };
+    let (classes, note) = match image_doubt(block, document) {
+        Some(doubt) => (
+            vec!["dx-model", "dx-image-doubt"],
+            format!(" data-note=\"{}\"", escape_html(&doubt)),
+        ),
+        None => (vec!["dx-model"], String::new()),
+    };
+    const PREFIX: &str = "data:model/gltf-binary;base64,";
+    let hydrated = block.src.strip_prefix(PREFIX).is_some_and(|b64| {
+        b64.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+    });
+    if !hydrated {
+        return format!(
+            "<figure{}{note}>\n<p>{}</p>{caption}\n</figure>",
+            attributes(block, &classes),
+            escape_html(if alt.is_empty() { &block.src } else { &alt })
+        );
+    }
+    // The model rides in as a string literal; it is only the prefix and base64 (checked above), so no byte of it
+    // can end the string or the script.
+    let model = format!("\"{}\"", block.src);
+    let page = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;\
+         background:#292b30;overflow:hidden}}#c{{width:100%;height:100%;display:block;cursor:grab}}\
+         #n{{display:none;position:absolute;top:0;left:0;right:0;padding:12px;font:13px sans-serif;\
+         color:#ddd}}</style></head><body><canvas id=\"c\"></canvas><p id=\"n\"></p>\
+         <script>window.DX_MODEL={model};</script><script>{MODEL_VIEWER}</script></body></html>"
+    );
+    let (w, h) = MODEL_FRAME;
+    format!(
+        "<figure{}{note}>\n<iframe sandbox=\"allow-scripts\" title=\"3D model\" \
+         style=\"width:100%;max-width:{w}px;height:{h}px;border:0;border-radius:6px\" \
+         srcdoc=\"{}\"></iframe>{caption}\n</figure>",
+        attributes(block, &classes),
+        escape_html(&page)
+    )
+}
+
 /// Why an image's `for=` claim cannot be vouched for, if it cannot — `None` means the
 /// producing block's recorded output says `ok` and the picture stands proven.
 fn image_doubt(block: &Block, document: &Document) -> Option<String> {
@@ -819,6 +880,22 @@ mod tests {
                 ..HtmlOptions::default()
             },
         )
+    }
+
+    /// A hydrated `::model` is dx's viewer in a frame that may run scripts and nothing else, with the model's
+    /// bytes as its only input; anything not a hydrated GLB never reaches a script.
+    #[test]
+    fn a_model_is_drawn_by_dx_s_viewer_in_a_script_only_frame() {
+        let page = fragment("::model id=m src=\"data:model/gltf-binary;base64,Z2xURgIAAAA=\"\nThe bench\n::end\n");
+        assert!(page.contains("sandbox=\"allow-scripts\""), "{page}");
+        assert!(!page.contains("allow-same-origin"));
+        assert!(page.contains("window.DX_MODEL=&quot;data:model/gltf-binary;base64,Z2xURgIAAAA=&quot;"));
+        assert!(page.contains("getContext(&quot;webgl&quot;"), "the viewer is dx's own, inlined");
+        assert!(page.contains("<figcaption>The bench</figcaption>"));
+        let unhydrated = fragment("::model id=m src=models/x.glb\n::end\n");
+        assert!(!unhydrated.contains("<iframe"), "{unhydrated}");
+        let hostile = fragment("::model id=m src=\"data:model/gltf-binary;base64,\\\";alert(1)//\"\n::end\n");
+        assert!(!hostile.contains("<iframe"), "a src that is not base64 never reaches the viewer: {hostile}");
     }
 
     /// The property a live page rests on: rendering one block on its own and rendering the

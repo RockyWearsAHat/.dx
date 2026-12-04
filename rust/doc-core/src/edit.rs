@@ -87,7 +87,7 @@ pub fn body(block: &Block) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        "image" => block.alt.clone(),
+        "image" | "model" => block.alt.clone(),
         _ => block.text.clone(),
     }
 }
@@ -129,7 +129,7 @@ pub fn set_body(block: &mut Block, body: &str) {
                 .collect();
             block.text.clear();
         }
-        "image" => block.alt = body.to_string(),
+        "image" | "model" => block.alt = body.to_string(),
         _ => block.text = body.to_string(),
     }
 }
@@ -771,6 +771,7 @@ pub fn board_invalid_block_type(kind: &str) -> Option<String> {
         "stylesheet" => Some("stylesheet blocks are references and render as empty; place code or styled content instead".to_string()),
         "style" => Some("style blocks render as empty; place code or content that shows output instead".to_string()),
         "image" => Some("image blocks need a src= file path; place a view or code that generates the image instead".to_string()),
+        "model" => Some("model blocks need a src= file path; place the model in the page flow instead".to_string()),
         _ => None,
     }
 }

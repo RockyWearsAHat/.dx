@@ -74,6 +74,7 @@ const BLOCK_TYPES: &[&str] = &[
     "quote",
     "code",
     "image",
+    "model",
     "checklist",
     "nav",
     "rule",

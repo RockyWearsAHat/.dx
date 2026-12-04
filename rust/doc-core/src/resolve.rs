@@ -545,7 +545,7 @@ pub fn hydrate(document: &mut Document, resolver: &dyn Resolver) -> Vec<Unresolv
     }
 
     for block in &mut document.blocks {
-        if block.kind != "image" {
+        if !matches!(block.kind.as_str(), "image" | "model") {
             continue;
         }
         // Only a confined folder path is a reference to fill; a remote URL, a `data:` URI
@@ -556,7 +556,8 @@ pub fn hydrate(document: &mut Document, resolver: &dyn Resolver) -> Vec<Unresolv
         // SVG is a document that can script, so it is never inlined; a file outside the
         // media allow-list keeps its reference too, rather than being embedded as a type
         // a page must not carry.
-        let Some(media) = image_media_type(&path) else {
+        let media = if block.kind == "model" { model_media_type(&path) } else { image_media_type(&path) };
+        let Some(media) = media else {
             continue;
         };
         match resolver.binary(&path) {
@@ -602,6 +603,11 @@ pub fn hydrate(document: &mut Document, resolver: &dyn Resolver) -> Vec<Unresolv
 /// Public so a writing surface can warn at save time instead of leaving the reader to
 /// discover the refusal at render.
 pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The media type a `::model` may embed, judged by the file's extension: a binary glTF, the one form dx's viewer reads.
+fn model_media_type(path: &str) -> Option<&'static str> {
+    path.rsplit_once('.').filter(|(_, ext)| ext.eq_ignore_ascii_case("glb")).map(|_| "model/gltf-binary")
+}
 
 /// The media type an `::image` may embed, judged by the file's extension.
 ///
@@ -943,6 +949,27 @@ mod tests {
         }
         assert_eq!(image_media_type("art/file.svg"), None);
         assert_eq!(image_media_type("no-extension"), None);
+    }
+
+    #[test]
+    fn a_model_embeds_its_glb_and_nothing_else() {
+        let mut document = parse(
+            "::model id=bench src=models/bench.glb for=build\nThe bench\n::end\n\n\
+             ::model id=other src=models/bench.obj\n::end\n",
+        );
+        let mut provided = Provided::new();
+        provided.add_binary("models/bench.glb", b"glTF\x02\x00\x00\x00");
+        provided.add_binary("models/bench.obj", b"v 0 0 0");
+        let notes = hydrate(&mut document, &provided);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(document.blocks[0].src.starts_with("data:model/gltf-binary;base64,"));
+        assert_eq!(document.blocks[0].alt, "The bench");
+        assert_eq!(document.blocks[0].for_block, "build");
+        assert_eq!(document.blocks[1].src, "models/bench.obj", "only a GLB is embedded");
+        assert_eq!(
+            crate::format::stringify(&parse("::model id=m src=a.glb for=b\nAlt\n::end\n")).trim_end(),
+            "::model id=m src=a.glb for=b\nAlt\n::end"
+        );
     }
 
     #[test]

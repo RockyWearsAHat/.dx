@@ -64,7 +64,7 @@ fn normalize_block(block: &Block, index: usize, registry: &mut IdRegistry) -> Bl
             normalized.items = normalize_list_items(&block.items, &block.text);
             normalized.label = js_trim(&block.label).to_string();
         }
-        "image" => {
+        "image" | "model" => {
             normalized.src = js_trim(&block.src).to_string();
             normalized.for_block = js_trim(&block.for_block).to_string();
             normalized.alt = js_trim(&block.alt).to_string();

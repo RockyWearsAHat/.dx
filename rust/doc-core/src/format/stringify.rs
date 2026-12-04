@@ -105,14 +105,14 @@ pub(crate) fn block_header(block: &Block) -> String {
             format!("::nav {}", attributes.join(" "))
         }
         // Unset `for` adds nothing, so no existing `::image` reformats on its next save.
-        "image" => {
+        "image" | "model" => {
             if !block.src.is_empty() {
                 attributes.push(format!("src={}", format_attribute_value(&block.src)));
             }
             if !block.for_block.is_empty() {
                 attributes.push(format!("for={}", format_attribute_value(&block.for_block)));
             }
-            format!("::image {}", attributes.join(" "))
+            format!("::{} {}", block.kind, attributes.join(" "))
         }
         // Unset `src` and `media` add nothing, so no existing `::style` reformats on save.
         "style" => {
@@ -209,7 +209,7 @@ fn block_body(block: &Block) -> String {
             })
             .collect::<Vec<String>>()
             .join("\n"),
-        "image" => block.alt.clone(),
+        "image" | "model" => block.alt.clone(),
         "stylesheet" | "rule" => String::new(),
         // style/script and the paragraph/quote/code/svg/html/graph/mermaid default all use
         // the block's `text` field verbatim.

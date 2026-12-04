@@ -268,7 +268,7 @@ fn extract_summary(blocks: &[Block]) -> String {
 fn block_search_text(block: &Block) -> String {
     match block.kind.as_str() {
         "style" | "stylesheet" | "script" | "rule" => String::new(),
-        "image" => {
+        "image" | "model" => {
             let alt = js_trim(&block.alt);
             if alt.is_empty() {
                 js_trim(&block.src).to_string()

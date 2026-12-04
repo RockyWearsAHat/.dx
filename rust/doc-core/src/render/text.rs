@@ -113,6 +113,7 @@ fn block_text(block: &Block, document: &Document, values: &Values) -> String {
             fence(output_language(block), &body).trim_end()
         ),
         "image" => image_text(block),
+        "model" => model_text(block),
         "rule" => "---".to_string(),
         "svg" | "html" | "mermaid" | "graph" => fence(&block.kind, &body),
         "script" => fence(script_language(block), &body),
@@ -130,6 +131,16 @@ fn block_text(block: &Block, document: &Document, values: &Values) -> String {
 /// megabytes of base64 nobody can read. Pixels are exactly what a text view cannot
 /// carry, so the stand-in states what the payload is and where to look at it, the same
 /// trade [`view_text`] makes for a framed page.
+/// A model in text: its meaning is its shape, drawn on the rendered routes, so text names it and where it comes from.
+fn model_text(block: &Block) -> String {
+    let source = if block.src.starts_with("data:") { "embedded" } else { block.src.as_str() };
+    if block.alt.is_empty() {
+        format!("[3D model: {source}]")
+    } else {
+        format!("[3D model \u{201c}{}\u{201d}: {source}]", block.alt)
+    }
+}
+
 fn image_text(block: &Block) -> String {
     let Some(payload) = block.src.strip_prefix("data:") else {
         return format!("![{}]({})", block.alt, block.src);

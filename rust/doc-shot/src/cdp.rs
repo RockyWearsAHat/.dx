@@ -631,6 +631,11 @@ pub(crate) fn launch_args(
     let mut args: Vec<String> = [
         "--headless",
         "--disable-gpu",
+        // WebGL in software (SwiftShader) with the GPU off, so a page image draws a `::model`'s
+        // viewer as a reader's browser does; the only script that draws in a page's frames is dx's
+        // own viewer, every other frame being sandboxed with scripts off.
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader",
         "--no-sandbox",
         "--hide-scrollbars",
         "--no-first-run",
