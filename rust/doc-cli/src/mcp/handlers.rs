@@ -666,8 +666,19 @@ fn search(args: &Value, root: &Path) -> ToolResult {
             if let Some(id) = &hit.block {
                 if let Some(scoped) = section(&hit.document.document, id) {
                     item["block"] = json!(id);
-                    item["excerpt"] =
-                        json!(excerpt(&text(&scoped, &TextOptions::default()), query));
+                    let shown = excerpt(&text(&scoped, &TextOptions::default()), query);
+                    // The code a document's answer cites comes with it: the finding and
+                    // the lines behind it in one call.
+                    if !workspace::is_source(&hit.document.relative) {
+                        let cites: Vec<Value> = workspace::citations(&directory, &shown)
+                            .into_iter()
+                            .map(|c| json!({ "path": c.path, "lines": format!("{}-{}", c.lines.0, c.lines.1), "text": c.text }))
+                            .collect();
+                        if !cites.is_empty() {
+                            item["cites"] = json!(cites);
+                        }
+                    }
+                    item["excerpt"] = json!(shown);
                 }
             }
             item

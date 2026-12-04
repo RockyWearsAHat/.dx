@@ -1378,9 +1378,23 @@ pub fn search(directory: &Path, query: &str, limit: usize) -> Result<Vec<Hit>, S
 /// Rank every searchable block as its own unit (its section's heading joins its title), and a
 /// document by its best block: the block that states the answer competes with a whole file
 /// that repeats the query's words, and a long session's one turn with a short report.
+///
+/// A long list is ranked item by item: a ledger of findings is one block holding dozens of
+/// facts, and as one unit its length buries the one bullet that answers. The hit still names
+/// the list's block, so a read of the hit is unchanged.
+///
+/// Each unit's score is then weighed by what kind of source it is ([`source_prior`]) and,
+/// for code, by whether it defines what the question names
+/// ([`doc_core::search::definition_boost`]); chat turns that only repeat a document found
+/// alongside them are dropped ([`drop_echoes`]).
 fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
     const SEP: char = '\u{1}';
+    let query_tokens = doc_core::search::distinct_tokens(query);
+    let about_tests = doc_core::search::asks_about_tests(&query_tokens);
+    let asks_for_code = asks_for_code(&query_tokens);
     let mut units: Vec<(String, Document)> = Vec::new();
+    let mut weights: HashMap<String, f64> = HashMap::new();
+    let mut defining: std::collections::HashSet<String> = std::collections::HashSet::new();
     for loaded in documents {
         let mut heading = String::new();
         for block in &loaded.document.blocks {
@@ -1392,12 +1406,26 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
                 continue;
             }
             let title = format!("{} {heading}", loaded.document.title);
-            let unit = Document {
-                title,
-                blocks: vec![block.clone()],
-                ..Document::default()
+            let mut weight = source_prior(&loaded.relative, block, about_tests);
+            let raise = if asks_for_code {
+                code_boost(&loaded.relative, block, &query_tokens)
+            } else {
+                1.0
             };
-            units.push((format!("{}{SEP}{}", loaded.relative, block.id), unit));
+            weight *= raise;
+            for (part, piece) in unit_pieces(block).into_iter().enumerate() {
+                let key = format!("{}{SEP}{}{SEP}{part}", loaded.relative, block.id);
+                weights.insert(key.clone(), weight);
+                if raise > 1.0 {
+                    defining.insert(key.clone());
+                }
+                let unit = Document {
+                    title: title.clone(),
+                    blocks: vec![piece],
+                    ..Document::default()
+                };
+                units.push((key, unit));
+            }
         }
     }
     let index = doc_core::search::SearchIndex::merge(in_parallel(&units, |(key, unit)| {
@@ -1407,26 +1435,339 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
         .iter()
         .map(|loaded| (loaded.relative.as_str(), loaded))
         .collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut taken = [0usize; 2];
-    index
+    let mut weighed: Vec<(String, f64)> = index
         .search(query)
         .into_iter()
-        .filter_map(|result| {
-            let (path, block) = result.path.split_once(SEP)?;
+        .map(|result| {
+            let weight = weights.get(&result.path).copied().unwrap_or(1.0);
+            (result.path, result.score * weight)
+        })
+        .collect();
+    weighed.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(core::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    // A file may answer more than once, but never crowd the list: a document up to
+    // [`PER_DOCUMENT`] of its blocks (a ledger's finding and the loop that measured it), a
+    // source file one, plus the chunk defining what the question names when that is not its
+    // best (a header and the function it describes); each further block scoring at least
+    // [`PER_FILE_SHARE`] of the file's best.
+    let mut best_of: HashMap<String, (f64, usize)> = HashMap::new();
+    let mut blocks_seen = std::collections::HashSet::new();
+    let mut taken = [0usize; 2];
+    let hits: Vec<Hit> = weighed
+        .into_iter()
+        .filter_map(|(key, score)| {
+            let mut fields = key.split(SEP);
+            let (path, block) = (fields.next()?, fields.next()?);
             let corpus = usize::from(!path.ends_with(".dx"));
-            if !seen.insert(path.to_string()) || taken[corpus] >= limit {
+            if !blocks_seen.insert((path.to_string(), block.to_string())) || taken[corpus] >= limit * 2 {
                 return None;
             }
+            let entry = best_of.entry(path.to_string()).or_insert((score, 0));
+            let defines = defining.contains(&key);
+            let room = if corpus == 0 { PER_DOCUMENT } else { 1 + usize::from(defines) };
+            if entry.1 >= room || (entry.1 > 0 && score < PER_FILE_SHARE * entry.0) {
+                return None;
+            }
+            entry.1 += 1;
             taken[corpus] += 1;
             by_path.get(path).map(|loaded| Hit {
                 block: Some(block.to_string()),
                 document: (*loaded).clone(),
-                score: result.score,
+                score,
             })
+        })
+        .collect();
+    drop_echoes(hits)
+}
+
+/// Most blocks one document may hold among a search's hits (see [`rank_by_block`]).
+const PER_DOCUMENT: usize = 2;
+/// Share of a file's best block score a further block of it must reach to be listed too.
+const PER_FILE_SHARE: f64 = 0.5;
+
+/// The pieces a block is ranked as: the block whole, and a list of more than [`LIST_SPLIT`]
+/// items also one piece an item (its nested items with it). A list scores as its best
+/// piece, so a ledger is found by the one finding that answers and a rule list by all of
+/// its rules together.
+fn unit_pieces(block: &doc_core::model::Block) -> Vec<doc_core::model::Block> {
+    let is_list = matches!(block.kind.as_str(), "bulleted-list" | "numbered-list" | "checklist");
+    let mut pieces = vec![block.clone()];
+    if is_list && block.items.len() > LIST_SPLIT {
+        pieces.extend(block.items.iter().map(|item| doc_core::model::Block {
+            items: vec![item.clone()],
+            text: String::new(),
+            ..block.clone()
+        }));
+    }
+    pieces
+}
+
+/// Items a list may hold and still be ranked whole (see [`unit_pieces`]).
+const LIST_SPLIT: usize = 3;
+
+/// What kind of source a block comes from, as a weight on its score.
+///
+/// A project's documents state its findings and rulings; its code states what it does;
+/// both answer at full weight. The rest repeat or surround them, and lose to them when the
+/// words match equally:
+/// - a **conversation turn** is where a fact was first said, so the owner's own words
+///   ([`PRIOR_SPOKEN`]) rank above the assistant's account of them ([`PRIOR_ACCOUNT`]), and
+///   a delegated agent's transcript, which mostly restates the brief it was given, lowest
+///   ([`PRIOR_DELEGATED`]);
+/// - **recipes, scripts and data** ([`PRIOR_SCRIPT`]) name things to run, not why;
+/// - **tests** ([`PRIOR_TEST`]) repeat a fact to check it, unless the question is about
+///   tests.
+fn source_prior(relative: &str, block: &doc_core::model::Block, about_tests: bool) -> f64 {
+    let lower = relative.to_ascii_lowercase();
+    if lower.ends_with(".jsonl") {
+        if lower.contains("/subagents/") {
+            return PRIOR_DELEGATED;
+        }
+        return if block.text.starts_with("user ") {
+            PRIOR_SPOKEN
+        } else {
+            PRIOR_ACCOUNT
+        };
+    }
+    if lower.ends_with(".dx") || lower.ends_with(".md") {
+        return 1.0;
+    }
+    if !about_tests && (is_test_path(&lower) || doc_core::search::is_test_code(&block.text)) {
+        return PRIOR_TEST;
+    }
+    let extension = lower.rsplit('.').next().unwrap_or("");
+    if SCRIPT_EXTENSIONS.contains(&extension) {
+        return PRIOR_SCRIPT;
+    }
+    1.0
+}
+
+/// The weights of [`source_prior`].
+const PRIOR_SPOKEN: f64 = 0.9;
+const PRIOR_ACCOUNT: f64 = 0.7;
+const PRIOR_DELEGATED: f64 = 0.45;
+const PRIOR_SCRIPT: f64 = 0.8;
+const PRIOR_TEST: f64 = 0.4;
+
+/// Extensions of files that are run or read as data rather than read as the program.
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "ps1", "sh", "bash", "zsh", "bat", "cmd", "json", "jsonc", "yaml", "yml", "toml", "tsv",
+    "csv", "txt", "log", "ini", "cfg", "conf", "env",
+];
+
+/// Whether a path names a test file or test folder (`soup_test.c`, `tests/`, `foo.spec.ts`).
+fn is_test_path(lower: &str) -> bool {
+    let name = lower.rsplit('/').next().unwrap_or(lower);
+    lower.contains("/tests/")
+        || lower.contains("/test/")
+        || name.starts_with("test_")
+        || name.contains("_test")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+}
+
+/// Whether the question asks for a piece of code by its kind ("which function", "what
+/// method", "where is it defined"): only then is the chunk that defines a named thing the
+/// answer, rather than the prose that explains it.
+fn asks_for_code(query_tokens: &[String]) -> bool {
+    let intent = doc_core::search::distinct_tokens(CODE_INTENT);
+    query_tokens.iter().any(|token| intent.contains(token))
+}
+
+/// Words that ask for code by its kind (see [`asks_for_code`]).
+const CODE_INTENT: &str =
+    "function method routine procedure implementation implemented defined definition class struct constant computed decides handled";
+
+/// A code block's raise for defining what the query names; `1.0` for anything that is not
+/// source code.
+fn code_boost(relative: &str, block: &doc_core::model::Block, query_tokens: &[String]) -> f64 {
+    let lower = relative.to_ascii_lowercase();
+    if lower.ends_with(".dx") || lower.ends_with(".md") || lower.ends_with(".jsonl") {
+        return 1.0;
+    }
+    doc_core::search::definition_boost(&block.text, query_tokens)
+}
+
+/// Drop each conversation turn that only repeats a document hit: one that shares a run of
+/// [`ECHO_WORDS`] words with the answering block of a document ranked anywhere in `hits`.
+/// The document is where the fact is kept and corrected; its echo in a transcript is the same
+/// answer again, costing a seat.
+fn drop_echoes(hits: Vec<Hit>) -> Vec<Hit> {
+    let answer_words = |hit: &Hit| -> Vec<String> {
+        let text = hit
+            .block
+            .as_deref()
+            .and_then(|id| hit.document.document.blocks.iter().find(|b| b.id == id))
+            .map(|block| {
+                let mut text = block.text.clone();
+                for item in &block.items {
+                    text.push(' ');
+                    text.push_str(&item_text(item));
+                }
+                text
+            })
+            .unwrap_or_default();
+        text.split_whitespace().map(str::to_lowercase).collect()
+    };
+    let mut kept_runs: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
+    for hit in hits.iter().filter(|hit| !hit.document.relative.ends_with(".jsonl")) {
+        for run in answer_words(hit).windows(ECHO_WORDS) {
+            kept_runs.insert(run.to_vec());
+        }
+    }
+    hits.into_iter()
+        .filter(|hit| {
+            !hit.document.relative.ends_with(".jsonl")
+                || !answer_words(hit)
+                    .windows(ECHO_WORDS)
+                    .any(|run| kept_runs.contains(run))
         })
         .collect()
 }
+
+/// An item's text with its nested items', for comparing whole answers.
+fn item_text(item: &doc_core::model::Item) -> String {
+    let mut text = item.text.clone();
+    for nested in &item.nested {
+        text.push(' ');
+        text.push_str(&item_text(nested));
+    }
+    text
+}
+
+/// Words in a row a turn must share with a document to count as repeating it.
+const ECHO_WORDS: usize = 12;
+
+/// One place a block's text cites in the project's code, resolved: `fab_energy.c:94` or
+/// `src/store.rs:120-140` becomes the file found under the search's folders and the lines
+/// around the cited ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Citation {
+    /// Path of the cited file, as found (relative to the folder searched, or absolute for a
+    /// folder `.doc/search-also` names).
+    pub path: String,
+    /// First and last line shown, 1-based and inclusive.
+    pub lines: (usize, usize),
+    /// Those lines' text.
+    pub text: String,
+}
+
+/// The code a block cites, so a finding and the code behind it come back together — the
+/// graph half of a search: a fact in a document links to the lines it names without a
+/// second search. A citation is a file name with an extension and a line or line range
+/// (`name.c:94`, `dir/name.rs:10-20`); each resolves to a file whose path ends with the
+/// cited one under `directory` or a folder its `.doc/search-also` names, and shows
+/// [`CITE_CONTEXT`] lines either side. At most [`CITES_PER_HIT`], in the order cited;
+/// citations that name no file in reach are left out.
+#[must_use]
+pub fn citations(directory: &Path, text: &str) -> Vec<Citation> {
+    let mut roots = vec![directory.to_path_buf()];
+    roots.extend(also_roots(directory));
+    let mut found = Vec::new();
+    for (cited, first, last) in cited_places(text) {
+        if found.len() >= CITES_PER_HIT {
+            break;
+        }
+        let Some(file) = roots.iter().find_map(|root| find_file(root, &cited)) else {
+            continue;
+        };
+        let Ok(body) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let lines: Vec<&str> = body.lines().collect();
+        if first == 0 || first > lines.len() {
+            continue;
+        }
+        let from = first.saturating_sub(CITE_CONTEXT).max(1);
+        let to = (last + CITE_CONTEXT).min(lines.len());
+        let shown = lines[from - 1..to].join("\n");
+        let path = file
+            .strip_prefix(directory)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let citation = Citation { path, lines: (from, to), text: shown };
+        if !found.contains(&citation) {
+            found.push(citation);
+        }
+    }
+    found
+}
+
+/// Whether a search hit's path is a source file rather than a document, a note or a
+/// conversation: a source file cites nothing worth resolving, it *is* the code.
+#[must_use]
+pub fn is_source(relative: &str) -> bool {
+    let lower = relative.to_ascii_lowercase();
+    !(lower.ends_with(".dx") || lower.ends_with(".md") || lower.ends_with(".jsonl"))
+}
+
+/// Lines shown either side of a cited line (see [`citations`]).
+const CITE_CONTEXT: usize = 3;
+/// Most citations one hit resolves (see [`citations`]).
+const CITES_PER_HIT: usize = 3;
+
+/// The `file.ext:line` and `file.ext:first-last` places named in `text`, in order.
+fn cited_places(text: &str) -> Vec<(String, usize, usize)> {
+    let mut places = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '(' | ')' | ',' | ';' | '"' | '\'')) {
+        let Some((file, place)) = word.rsplit_once(':') else { continue };
+        let place = place.trim_end_matches(|c: char| !c.is_ascii_digit());
+        let (first, last) = match place.split_once('-') {
+            Some((a, b)) => (a.parse().ok(), b.parse().ok()),
+            None => (place.parse().ok(), place.parse().ok()),
+        };
+        let (Some(first), Some(last)) = (first, last) else { continue };
+        let has_extension = file
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(stem, ext)| !stem.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()) && !ext.is_empty());
+        if has_extension && last >= first {
+            places.push((file.to_string(), first, last));
+        }
+    }
+    places
+}
+
+/// The file under `root` whose path ends with `cited`, skipping build and dependency folders;
+/// the shallowest when several do.
+fn find_file(root: &Path, cited: &str) -> Option<PathBuf> {
+    let direct = root.join(cited);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let name = cited.rsplit('/').next()?;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut best: Option<(usize, PathBuf)> = None;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > FIND_DEPTH {
+            continue;
+        }
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if path.is_dir() {
+                if !file_name.starts_with('.') && !matches!(file_name.as_ref(), "target" | "node_modules" | "build" | "dist") {
+                    stack.push((path, depth + 1));
+                }
+            } else if file_name == name
+                && path.to_string_lossy().replace('\\', "/").ends_with(cited)
+                && best.as_ref().is_none_or(|(d, _)| depth < *d)
+            {
+                best = Some((depth, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// How deep [`find_file`] looks under a folder.
+const FIND_DEPTH: usize = 8;
 
 /// The folders `directory/.doc/search-also` names, one a line (`~/` is the home folder), that
 /// exist and are not `directory` itself.
@@ -1532,6 +1873,49 @@ fn drop_noise(ranked: Vec<Hit>) -> Vec<Hit> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_finding_brings_the_lines_it_cites() {
+        let root = std::env::temp_dir().join(format!("dx-cites-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).expect("dir");
+        let body: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        fs::write(root.join("src").join("market.c"), body).expect("write");
+        let cites = citations(&root, "the arrival bids everything (market.c:10, see `src/market.c:12-13`; gone.c:4)");
+        assert_eq!(cites.len(), 2, "{cites:?}");
+        assert_eq!(cites[0].path, "src/market.c");
+        assert_eq!(cites[0].lines, (7, 13));
+        assert!(cites[0].text.contains("line 10"));
+        assert_eq!(cites[1].lines, (9, 16));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_long_list_is_found_by_its_one_answering_item_and_whole() {
+        let block = doc_core::model::Block {
+            kind: "bulleted-list".into(),
+            id: "findings".into(),
+            items: (0..5)
+                .map(|n| doc_core::model::Item { text: format!("finding {n}"), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+        let pieces = unit_pieces(&block);
+        assert_eq!(pieces.len(), 6);
+        assert_eq!(pieces[0].items.len(), 5);
+        assert!(pieces[1..].iter().all(|piece| piece.items.len() == 1 && piece.id == "findings"));
+    }
+
+    #[test]
+    fn transcripts_tests_and_scripts_weigh_less_than_documents_and_code() {
+        let block = doc_core::model::Block { text: "user 2026 the rule".into(), ..Default::default() };
+        let code = doc_core::model::Block { text: "fn settle() {}".into(), ..Default::default() };
+        assert!((source_prior("notes/decisions.dx", &block, false) - 1.0).abs() < f64::EPSILON);
+        assert!(source_prior("chat/a.jsonl", &block, false) > source_prior("chat/subagents/b.jsonl", &block, false));
+        assert!(source_prior("src/soup_test.c", &code, false) < 1.0);
+        assert!((source_prior("src/soup_test.c", &code, true) - 1.0).abs() < f64::EPSILON);
+        assert!(source_prior("run-v242.ps1", &code, false) < source_prior("src/market.rs", &code, false));
+    }
+
     use super::*;
 
     fn scratch(label: &str) -> PathBuf {

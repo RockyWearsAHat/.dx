@@ -68,9 +68,18 @@ pub fn run_search(args: &Args) -> Result<String, String> {
                     &doc_core::render::TextOptions::default(),
                 ))
             });
-            let line = serde_json::json!({
+            let mut line = serde_json::json!({
                 "path": hit.document.relative, "block": hit.block, "score": hit.score, "text": text,
             });
+            if let Some(text) = text.as_deref().filter(|_| !workspace::is_source(&hit.document.relative)) {
+                let cites: Vec<serde_json::Value> = workspace::citations(&root, text)
+                    .into_iter()
+                    .map(|c| serde_json::json!({ "path": c.path, "lines": format!("{}-{}", c.lines.0, c.lines.1), "text": c.text }))
+                    .collect();
+                if !cites.is_empty() {
+                    line["cites"] = serde_json::json!(cites);
+                }
+            }
             out.push_str(&format!("{line}\n"));
         }
         return Ok(out);

@@ -282,6 +282,95 @@ const VOCABULARY: &[&[&str]] = &[
 /// test wins on repetition every time, because repeating the query is what a test does.
 const TEST_DISCOUNT: f64 = 0.4;
 
+/// Words that open a definition, in the languages a project is written in. A line starting
+/// with one of these (after its indentation) declares the name that follows it.
+const DEFINING_KEYWORDS: &[&str] = &[
+    "fn", "def", "class", "struct", "enum", "trait", "impl", "interface", "type", "func",
+    "function", "macro_rules!", "#define", "module", "record", "union",
+];
+
+/// Words that look like a C definition's return type but begin a statement instead.
+const STATEMENT_WORDS: &[&str] = &[
+    "if", "for", "while", "switch", "return", "else", "do", "case", "goto", "sizeof",
+];
+
+/// The names `text` defines: the identifier after a defining keyword (`fn settle`,
+/// `class Store`), or the identifier before the opening parenthesis of a C-family function
+/// written at the left margin (`static int energy_keeps(double bid)`).
+///
+/// A question is usually about a thing, and the thing lives where it is defined; every
+/// other chunk that names it only uses it. Knowing which chunk defines a name is what lets
+/// [`definition_boost`] rank the definition above the test that calls it a hundred times.
+#[must_use]
+pub fn defined_names(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let words: Vec<&str> = trimmed
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '!' || c == '#'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        if let Some(at) = words
+            .iter()
+            .position(|word| DEFINING_KEYWORDS.contains(word))
+            .filter(|at| words[..*at].iter().all(|w| matches!(*w, "pub" | "async" | "export" | "static" | "inline" | "const" | "unsafe" | "extern" | "default" | "abstract" | "public" | "private" | "protected" | "crate")))
+        {
+            if let Some(name) = words.get(at + 1) {
+                names.push((*name).to_string());
+            }
+            continue;
+        }
+        // C family: at the left margin, a type then a name then `(`, not a statement.
+        let at_margin = line.len() == trimmed.len();
+        let Some(paren) = trimmed.find('(') else { continue };
+        let head: Vec<&str> = trimmed[..paren].split_whitespace().collect();
+        let is_statement = head.first().is_some_and(|word| STATEMENT_WORDS.contains(word));
+        if at_margin && head.len() >= 2 && !is_statement && !trimmed.ends_with(';') {
+            let name = head[head.len() - 1].trim_start_matches('*');
+            if name.chars().all(|c| c.is_alphanumeric() || c == '_') && !name.is_empty() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// How much a source chunk's score is raised for defining what the query asks about: one
+/// step of [`DEFINITION_STEP`] for each query token that names a part of a name the chunk
+/// defines, up to [`DEFINITION_CAP`]. `1.0` when it defines nothing the query names.
+///
+/// Matching goes through the same tokeniser as the query, so `keeps` reaches `energy_keeps`
+/// and `bitPack`, and a stemmed `settles` reaches `settle`.
+#[must_use]
+pub fn definition_boost(text: &str, query_tokens: &[String]) -> f64 {
+    let mut named = 0usize;
+    let names = defined_names(text);
+    if names.is_empty() {
+        return 1.0;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for name in &names {
+        for token in distinct_tokens(&name.replace('_', " ")) {
+            parts.push(token);
+        }
+        for token in distinct_tokens(name) {
+            parts.push(token);
+        }
+    }
+    for token in query_tokens {
+        if parts.contains(token) {
+            named += 1;
+        }
+    }
+    (1.0 + DEFINITION_STEP * named as f64).min(DEFINITION_CAP)
+}
+
+/// The raise per query token a chunk's definitions name (see [`definition_boost`]).
+const DEFINITION_STEP: f64 = 1.0;
+/// The most a chunk's definitions can raise it: enough to lift a definition over the tests
+/// and callers that repeat its name, never enough to beat a chunk that answers far better.
+const DEFINITION_CAP: f64 = 3.0;
+
 /// A search result: the document path and its relevance score (higher is better).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredHit {
@@ -937,7 +1026,8 @@ pub fn best_block_id(document: &Document, query: &str) -> Option<String> {
 
 /// Whether a query is asking about tests, in which case a test block is the answer and must
 /// not be discounted. Tokens arrive stemmed, so `tests` and `testing` are both `test`.
-fn asks_about_tests(query_tokens: &[String]) -> bool {
+#[must_use]
+pub fn asks_about_tests(query_tokens: &[String]) -> bool {
     query_tokens
         .iter()
         .any(|token| matches!(token.as_str(), "test" | "spec" | "assert" | "fixture"))
@@ -964,8 +1054,23 @@ const TEST_MARKERS: &[&str] = &[
 ];
 
 /// Whether a block's text reads as test code (see [`TEST_MARKERS`]).
-fn is_test_code(text: &str) -> bool {
-    TEST_MARKERS.iter().any(|marker| text.contains(marker))
+#[must_use]
+pub fn is_test_code(text: &str) -> bool {
+    TEST_MARKERS.iter().any(|marker| has_marker(text, marker))
+}
+
+/// Whether `text` holds `marker` as a marker rather than inside a longer word: `it(` is a
+/// test, but `bit(`, `commit(` and `exit(` are code, so a marker that opens with a letter
+/// must not follow one.
+fn has_marker(text: &str, marker: &str) -> bool {
+    let opens_word = marker.starts_with(|c: char| c.is_alphanumeric());
+    text.match_indices(marker).any(|(at, _)| {
+        !opens_word
+            || !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    })
 }
 
 /// Build a [`SearchIndex`] over `(path, document)` pairs.
@@ -1317,6 +1422,31 @@ pub fn source_document(path: &str, text: &str) -> Document {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_test_marker_inside_another_word_is_not_a_test() {
+        assert!(is_test_code("it(\"packs\", () => {})"));
+        assert!(is_test_code("#[test]\nfn packs() {}"));
+        assert!(!is_test_code("let b = bit(x); commit(); exit(1); split(\",\");"));
+    }
+
+    #[test]
+    fn definitions_are_named_in_every_language_the_index_reads() {
+        let c = "static int energy_keeps(double bid, double due) {\n    return bid >= due;\n}";
+        assert_eq!(defined_names(c), vec!["energy_keeps"]);
+        assert_eq!(defined_names("pub fn settle_rent(world: &World) {"), vec!["settle_rent"]);
+        assert_eq!(defined_names("def teach_region(parent):"), vec!["teach_region"]);
+        assert!(defined_names("    if (keeps(x)) {\n    energy_keeps(a, b);").is_empty());
+    }
+
+    #[test]
+    fn a_chunk_defining_what_the_query_names_is_raised_and_one_merely_calling_it_is_not() {
+        let query = distinct_tokens("which function decides who keeps room");
+        let defining = "static int energy_keeps(double bid, double due) {";
+        let calling = "    if (energy_keeps(bid, due)) pay();";
+        assert!(definition_boost(defining, &query) > 1.0);
+        assert!((definition_boost(calling, &query) - 1.0).abs() < f64::EPSILON);
+    }
+
     /// Index a corpus the tests own by value; the engine indexes borrowed documents.
     fn indexed(docs: &[(String, Document)]) -> SearchIndex {
         build_index(
