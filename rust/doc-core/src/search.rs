@@ -1413,6 +1413,27 @@ pub fn source_document(path: &str, text: &str) -> Document {
         start = end.max(start + 1);
     }
 
+    // Each definition is also a unit of its own: its comment, its first line and its body.
+    // A question asks about a thing, and a 40-line window cuts a thing in half or buries it
+    // among its neighbours; the definition's own unit carries its name and comment as its
+    // label (`label` and `alt`), so "who keeps room" reaches `energy_keeps` through the
+    // comment that says what it is for.
+    let prose = path
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt" | "json" | "jsonl" | "csv" | "tsv" | "log"));
+    for definition in source_definitions(text).into_iter().filter(|_| !prose) {
+        blocks.push(Block {
+            id: format!("L{}-L{}", definition.first, definition.last),
+            kind: "code".to_string(),
+            class_name: DEFINITION_CLASS.to_string(),
+            label: definition.name,
+            alt: definition.comment,
+            text: lines[definition.first - 1..definition.last].join("\n"),
+            ..Block::default()
+        });
+    }
+
     Document {
         title: path.to_string(),
         blocks,
@@ -1420,8 +1441,176 @@ pub fn source_document(path: &str, text: &str) -> Document {
     }
 }
 
+/// The class a definition's own block carries in a source document (see [`source_document`]).
+pub const DEFINITION_CLASS: &str = "definition";
+
+/// One definition in a source file: its lines (1-based, inclusive, its leading comment
+/// included), its name, and its comment's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    /// First line: the comment above the definition when it has one, else its first line.
+    pub first: usize,
+    /// Last line of its body, at most [`DEFINITION_LINES`] after its first line.
+    pub last: usize,
+    /// The name it defines.
+    pub name: String,
+    /// The comment above it, on its first line, or opening its body, as plain words.
+    pub comment: String,
+}
+
+/// Most lines a definition's own unit holds.
+const DEFINITION_LINES: usize = 60;
+
+/// The definitions in `text`, in order: every line [`defined_names`] reads a name from that
+/// is not a declaration (a C prototype or a statement ending in `;`, unless a macro), with
+/// the comment lines directly above it and its body — to the brace that closes it, or for an
+/// indented language to the next line no deeper than it.
+#[must_use]
+pub fn source_definitions(text: &str) -> Vec<Definition> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if is_comment_line(trimmed) {
+            continue;
+        }
+        let Some(name) = defined_names(line).into_iter().next() else { continue };
+        let is_macro = trimmed.starts_with("#define");
+        // A declaration ends with `;`, its trailing comment aside.
+        let code = trimmed.find("/*").or_else(|| trimmed.find("//")).map_or(trimmed, |at| &trimmed[..at]);
+        if code.trim_end().ends_with(';') && !is_macro {
+            continue;
+        }
+        let first = comment_start(&lines, at);
+        let last = body_end(&lines, at, is_macro);
+        let mut comment: Vec<&str> = lines[first..at].iter().map(|l| l.trim()).collect();
+        if let Some(trailing) = line.find("/*").or_else(|| line.find("//")) {
+            comment.push(&line[trailing..]);
+        }
+        for opening in lines.iter().take(last + 1).skip(at + 1).take(3) {
+            let opening = opening.trim_start();
+            if is_comment_line(opening) || opening.starts_with("\"\"\"") {
+                comment.push(opening);
+            }
+        }
+        let comment = comment
+            .join(" ")
+            .split(['/', '*', '#', '"'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        found.push(Definition { first: first + 1, last: last + 1, name, comment });
+    }
+    found
+}
+
+/// The first line of the comment directly above line `at` (`at` itself when there is none):
+/// a run of comment lines, or a `/* … */` block whose middle lines carry no marker of their own.
+fn comment_start(lines: &[&str], at: usize) -> usize {
+    let mut first = at;
+    while first > 0 {
+        let above = lines[first - 1];
+        if above.trim_end().ends_with("*/") && !above.contains("/*") {
+            // The end of a block comment: its start is the nearest line above holding `/*`.
+            match (first.saturating_sub(BLOCK_COMMENT_LINES)..first - 1).rev().find(|i| lines[*i].contains("/*")) {
+                Some(opening) => first = opening,
+                None => break,
+            }
+        } else if is_comment_line(above.trim_start()) {
+            first -= 1;
+        } else {
+            break;
+        }
+    }
+    first
+}
+
+/// Most lines [`comment_start`] walks up a block comment.
+const BLOCK_COMMENT_LINES: usize = 30;
+
+/// Whether a (left-trimmed) line is a comment line in the languages a project is written in.
+fn is_comment_line(trimmed: &str) -> bool {
+    ["//", "/*", "* ", "*/", "#", "--", "\"\"\""]
+        .iter()
+        .any(|marker| trimmed.starts_with(marker))
+        && !trimmed.starts_with("#define")
+        && !trimmed.starts_with("#[")
+        || trimmed == "*"
+}
+
+/// The 0-based last line of the definition opening at line `at`: where its braces close, or
+/// (no brace near its first line) the last line deeper than it; a macro to its last `\`
+/// continuation. Never more than [`DEFINITION_LINES`] on.
+fn body_end(lines: &[&str], at: usize, is_macro: bool) -> usize {
+    let cap = (at + DEFINITION_LINES).min(lines.len() - 1);
+    if is_macro {
+        let mut end = at;
+        while end < cap && lines[end].trim_end().ends_with('\\') {
+            end += 1;
+        }
+        return end;
+    }
+    let mut depth = 0i32;
+    let mut opened = false;
+    for (offset, line) in lines[at..=cap].iter().enumerate() {
+        for c in line.chars() {
+            match c {
+                '{' => {
+                    depth += 1;
+                    opened = true;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if opened && depth <= 0 {
+            return at + offset;
+        }
+        if !opened && offset >= 2 {
+            break;
+        }
+    }
+    if opened {
+        return cap;
+    }
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let base = indent(lines[at]);
+    let mut end = at;
+    for (offset, line) in lines[at + 1..=cap].iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indent(line) <= base {
+            break;
+        }
+        end = at + 1 + offset;
+    }
+    end
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_definition_is_its_own_unit_with_its_comment_and_body() {
+        let code = "int x;\n\n/* whether a rent bid keeps its room: it bids something */\nstatic int energy_keeps(double bid, double due) {\n    return bid >= due;\n}\nstatic int other(void);\n#define MAX(a, b) \\\n  ((a) > (b) ? (a) : (b))\ndef settle(world):\n    \"\"\"settles rent\"\"\"\n    pay(world)\n\nx = 1";
+        let found = source_definitions(code);
+        let names: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["energy_keeps", "MAX", "settle"]);
+        assert_eq!((found[0].first, found[0].last), (3, 6));
+        assert!(found[0].comment.contains("keeps its room"), "{}", found[0].comment);
+        assert_eq!((found[1].first, found[1].last), (8, 9));
+        assert_eq!((found[2].first, found[2].last), (10, 12));
+        assert!(found[2].comment.contains("settles rent"));
+        let wrapped = "/* the present's lottery tickets: each part's own bid.\n   When nobody bids, everyone draws alike */\nstatic void market_tickets(int n) {\n}";
+        let ticket = &source_definitions(wrapped)[0];
+        assert_eq!((ticket.first, ticket.last), (1, 4));
+        assert!(ticket.comment.contains("everyone draws alike"), "{}", ticket.comment);
+        assert!(source_definitions("void draw(rng_t *r);  /* a random word */").is_empty());
+        let document = source_document("a.c", code);
+        assert!(document.blocks.iter().any(|b| b.class_name == DEFINITION_CLASS && b.label == "energy_keeps" && b.id == "L3-L6"));
+    }
+
     #[test]
     fn a_test_marker_inside_another_word_is_not_a_test() {
         assert!(is_test_code("it(\"packs\", () => {})"));

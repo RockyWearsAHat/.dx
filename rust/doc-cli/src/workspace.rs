@@ -1395,6 +1395,7 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
     let mut units: Vec<(String, Document)> = Vec::new();
     let mut weights: HashMap<String, f64> = HashMap::new();
     let mut defining: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut definitions: std::collections::HashSet<String> = std::collections::HashSet::new();
     for loaded in documents {
         let mut heading = String::new();
         for block in &loaded.document.blocks {
@@ -1402,10 +1403,21 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
                 heading = block.text.clone();
                 continue;
             }
+            let is_definition = block.class_name == doc_core::search::DEFINITION_CLASS;
             if block.id.is_empty() {
                 continue;
             }
-            let title = format!("{} {heading}", loaded.document.title);
+            // A definition's own unit is labelled by what it defines and its comment, at the
+            // title's weight: the name and the sentence saying what it is for are the words a
+            // question about it uses.
+            // A definition's own unit is labelled by its name and its comment's lead, at the
+            // title's weight: the words a question about it uses.
+            let label = if is_definition {
+                format!("{} {}", block.label, lead_sentence(&block.alt))
+            } else {
+                String::new()
+            };
+            let title = format!("{} {heading} {label}", loaded.document.title);
             let mut weight = source_prior(&loaded.relative, block, about_tests);
             let raise = if asks_for_code {
                 code_boost(&loaded.relative, block, &query_tokens)
@@ -1413,11 +1425,15 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
                 1.0
             };
             weight *= raise;
-            for (part, piece) in unit_pieces(block).into_iter().enumerate() {
+            let pieces = if is_definition { vec![definition_head(block)] } else { unit_pieces(block) };
+            for (part, piece) in pieces.into_iter().enumerate() {
                 let key = format!("{}{SEP}{}{SEP}{part}", loaded.relative, block.id);
                 weights.insert(key.clone(), weight);
                 if raise > 1.0 {
                     defining.insert(key.clone());
+                }
+                if is_definition {
+                    definitions.insert(key.clone());
                 }
                 let unit = Document {
                     title: title.clone(),
@@ -1454,6 +1470,7 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
     // best (a header and the function it describes); each further block scoring at least
     // [`PER_FILE_SHARE`] of the file's best.
     let mut best_of: HashMap<String, (f64, usize)> = HashMap::new();
+    let mut shown_ranges: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     let mut blocks_seen = std::collections::HashSet::new();
     let mut taken = [0usize; 2];
     let hits: Vec<Hit> = weighed
@@ -1466,10 +1483,20 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
                 return None;
             }
             let entry = best_of.entry(path.to_string()).or_insert((score, 0));
-            let defines = defining.contains(&key);
+            let defines = defining.contains(&key) || definitions.contains(&key);
             let room = if corpus == 0 { PER_DOCUMENT } else { 1 + usize::from(defines) };
             if entry.1 >= room || (entry.1 > 0 && score < PER_FILE_SHARE * entry.0) {
                 return None;
+            }
+            // Lines already shown are not shown again: a definition and the window around it
+            // are one answer.
+            let range = line_range(block);
+            let shown = shown_ranges.entry(path.to_string()).or_default();
+            if range.is_some_and(|(a, b)| shown.iter().any(|(c, d)| a <= *d && *c <= b)) {
+                return None;
+            }
+            if let Some(range) = range {
+                shown.push(range);
             }
             entry.1 += 1;
             taken[corpus] += 1;
@@ -1481,6 +1508,47 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
         })
         .collect();
     drop_echoes(hits)
+}
+
+/// A definition's unit as ranked: its comment, its signature and the first
+/// [`DEFINITION_HEAD_LINES`] lines of its body. What a thing is for is stated there; the rest
+/// of a long body is detail its window chunk already ranks, and would only dilute the unit.
+fn definition_head(block: &doc_core::model::Block) -> doc_core::model::Block {
+    let signature = block
+        .text
+        .lines()
+        .position(|line| line.contains(block.label.as_str()))
+        .unwrap_or(0);
+    let text = block
+        .text
+        .lines()
+        .take(signature + 1 + DEFINITION_HEAD_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    doc_core::model::Block { text, ..block.clone() }
+}
+
+/// Body lines a definition's ranked unit keeps after its signature (see [`definition_head`]).
+const DEFINITION_HEAD_LINES: usize = 4;
+
+/// A comment's first sentence, at most [`LEAD_CHARS`] bytes: what the thing is for, without
+/// the history and caveats that follow and would dilute a label.
+fn lead_sentence(comment: &str) -> &str {
+    let end = comment.find(". ").unwrap_or(comment.len()).min(LEAD_CHARS);
+    let mut end = end.min(comment.len());
+    while !comment.is_char_boundary(end) {
+        end -= 1;
+    }
+    &comment[..end]
+}
+
+/// Longest comment lead [`lead_sentence`] keeps.
+const LEAD_CHARS: usize = 160;
+
+/// The 1-based line range a source block's id names (`L12-L40`), when it names one.
+fn line_range(block: &str) -> Option<(usize, usize)> {
+    let (first, last) = block.strip_prefix('L')?.split_once("-L")?;
+    Some((first.parse().ok()?, last.parse().ok()?))
 }
 
 /// Most blocks one document may hold among a search's hits (see [`rank_by_block`]).
@@ -1694,6 +1762,98 @@ pub fn citations(directory: &Path, text: &str) -> Vec<Citation> {
             found.push(citation);
         }
     }
+    // A function named without its place (`bid_bits`, `market_tickets()`) is looked up where
+    // it is defined.
+    let names: Vec<String> = cited_names(text)
+        .into_iter()
+        .filter(|name| !found.iter().any(|c| c.text.contains(name.as_str())))
+        .collect();
+    if found.len() < CITES_PER_HIT && !names.is_empty() {
+        for (name, file, first, last) in find_definitions(&roots, &names) {
+            if found.len() >= CITES_PER_HIT {
+                break;
+            }
+            let Ok(body) = fs::read_to_string(&file) else { continue };
+            let lines: Vec<&str> = body.lines().collect();
+            let to = last.min(first + NAMED_LINES - 1).min(lines.len());
+            let path = file
+                .strip_prefix(directory)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let _ = name;
+            found.push(Citation { path, lines: (first, to), text: lines[first - 1..to].join("\n") });
+        }
+    }
+    found
+}
+
+/// Lines a citation by name shows from its definition's first line (its comment included).
+const NAMED_LINES: usize = 16;
+
+/// The code names `text` cites without a place: a word written as code (in backticks, or
+/// followed by `()`) that reads as an identifier — holding `_` or a case change, at least
+/// [`MIN_NAME`] characters — in order, once each.
+fn cited_names(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let bytes: Vec<char> = text.chars().collect();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !(bytes[at].is_alphabetic() || bytes[at] == '_') || (at > 0 && (bytes[at - 1].is_alphanumeric() || bytes[at - 1] == '_' || bytes[at - 1] == '.' || bytes[at - 1] == '/')) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && (bytes[at].is_alphanumeric() || bytes[at] == '_') {
+            at += 1;
+        }
+        let word: String = bytes[start..at].iter().collect();
+        let in_backticks = start > 0 && bytes[start - 1] == '`';
+        let called = bytes.get(at) == Some(&'(');
+        let compound = word.contains('_') || word.chars().zip(word.chars().skip(1)).any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+        if (in_backticks || called) && compound && word.len() >= MIN_NAME && !names.contains(&word) {
+            names.push(word);
+        }
+    }
+    names
+}
+
+/// Shortest name [`cited_names`] reads as a code name.
+const MIN_NAME: usize = 4;
+
+/// Where each of `names` is defined under `roots`: (name, file, first line, last line), the
+/// first root's definition winning. One pass over the roots' source files, each read only
+/// when it holds one of the names.
+fn find_definitions(roots: &[PathBuf], names: &[String]) -> Vec<(String, PathBuf, usize, usize)> {
+    let mut found: Vec<(String, PathBuf, usize, usize)> = Vec::new();
+    for root in roots {
+        let mut files = git_listed_files(root).unwrap_or_else(|| {
+            let mut walked = Vec::new();
+            collect_source_files(root, &mut walked);
+            walked
+        });
+        files.sort();
+        for file in files {
+            if found.len() == names.len() {
+                return order_by(found, names);
+            }
+            let Ok(text) = fs::read_to_string(&file) else { continue };
+            if !names.iter().any(|name| text.contains(name.as_str())) {
+                continue;
+            }
+            for definition in doc_core::search::source_definitions(&text) {
+                if names.contains(&definition.name) && !found.iter().any(|f| f.0 == definition.name) {
+                    found.push((definition.name, file.clone(), definition.first, definition.last));
+                }
+            }
+        }
+    }
+    order_by(found, names)
+}
+
+/// `found` in the order `names` lists them.
+fn order_by(mut found: Vec<(String, PathBuf, usize, usize)>, names: &[String]) -> Vec<(String, PathBuf, usize, usize)> {
+    found.sort_by_key(|f| names.iter().position(|n| *n == f.0).unwrap_or(usize::MAX));
     found
 }
 
@@ -1880,6 +2040,10 @@ mod tests {
         fs::create_dir_all(root.join("src")).expect("dir");
         let body: String = (1..=20).map(|n| format!("line {n}\n")).collect();
         fs::write(root.join("src").join("market.c"), body).expect("write");
+        fs::write(root.join("src").join("rent.c"), "int a;\n/* whether a bid keeps its room */\nstatic int energy_keeps(double b) {\n    return b > 0;\n}\n").expect("write");
+        let named = citations(&root, "rent is kept by `energy_keeps`, see bid_bits() too");
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert_eq!((named[0].path.as_str(), named[0].lines), ("src/rent.c", (2, 5)));
         let cites = citations(&root, "the arrival bids everything (market.c:10, see `src/market.c:12-13`; gone.c:4)");
         assert_eq!(cites.len(), 2, "{cites:?}");
         assert_eq!(cites[0].path, "src/market.c");
