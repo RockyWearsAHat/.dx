@@ -1019,8 +1019,11 @@ const MAX_SOURCE_BYTES: u64 = 512 * 1024;
 ///
 /// Complexity: `O(n)` in the bytes of the files offered, over the available cores.
 fn source_corpus(directory: &Path) -> Vec<Loaded> {
-    let mut files = Vec::new();
-    collect_source_files(directory, &mut files);
+    let mut files = git_listed_files(directory).unwrap_or_else(|| {
+        let mut walked = Vec::new();
+        collect_source_files(directory, &mut walked);
+        walked
+    });
     files.sort();
     let mut corpus: Vec<Loaded> = in_parallel(&files, |path| {
         let relative = path
@@ -1051,6 +1054,29 @@ fn source_corpus(directory: &Path) -> Vec<Loaded> {
         }
     }
     corpus
+}
+
+/// The searchable files git would show in `directory` (tracked, and untracked but not ignored),
+/// when it is a repository: a walk reads what `.gitignore` keeps out, and one ignored data
+/// folder (onebit-blender's 3.2 GB knowledge/raw) made every search there take 14 s.
+fn git_listed_files(directory: &Path) -> Option<Vec<PathBuf>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let listed = String::from_utf8_lossy(&output.stdout);
+    Some(
+        listed
+            .split('\0')
+            .filter(|relative| !relative.is_empty() && searchable_path(relative))
+            .map(|relative| directory.join(relative))
+            .filter(|path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES))
+            .collect(),
+    )
 }
 
 /// Apply `work` to every item across the machine's cores, keeping the input's order.
@@ -1321,50 +1347,82 @@ pub fn search(directory: &Path, query: &str, limit: usize) -> Result<Vec<Hit>, S
     let mut documents = load_all(directory)?.documents;
     // The source side is the tree as it stands (plus a sparse worktree's files from git).
     documents.extend(source_corpus(directory));
-    // Tokenising is the expensive half of a search, and it is per-document work: index the
-    // slices in parallel and join them (`SearchIndex::merge`). The join is order-preserving,
-    // so the ranking is the ranking a single thread would have produced.
-    let index = doc_core::search::SearchIndex::merge(in_parallel(&documents, |loaded| {
-        doc_core::search::build_index([(loaded.relative.as_str(), &loaded.document)])
-    }));
-    let by_path: HashMap<&str, &Loaded> = documents
-        .iter()
-        .map(|loaded| (loaded.relative.as_str(), loaded))
-        .collect();
+    // The project's own conversations and memory notes, and any folder it names in
+    // `.doc/search-also` (one path a line): one query covers decisions, docs and code.
+    documents.extend(crate::chat::corpus(directory));
+    for also in also_roots(directory) {
+        let mut more = load_all(&also).map(|listing| listing.documents).unwrap_or_default();
+        more.extend(source_corpus(&also));
+        for loaded in &mut more {
+            loaded.relative = also.join(&loaded.relative).to_string_lossy().into_owned();
+        }
+        documents.extend(more);
+    }
+    let ranked = rank_by_block(&documents, query, limit);
+    let hits = cap_without_shutout(drop_noise(ranked), limit);
+    crate::coverage::record(directory, query, &hits);
+    Ok(hits)
+}
 
-    // Each corpus offers at most `limit` *candidates* here — plenty to fill the caller's
-    // budget from either side, and enough to hold a rescue candidate in reserve for
-    // `cap_without_shutout` — without letting a single sprawling corpus (a hundred source
-    // files each mentioning the query once) cost more ranking work than the caller asked for.
-    // This walk only skips over-cap results; it never reorders what `index.search` already
-    // sorted, so `ranked` stays best-score-first across both corpora, interleaved.
-    let mut documents_taken = 0;
-    let mut source_taken = 0;
-    let ranked: Vec<Hit> = index
+/// Rank every searchable block as its own unit (its section's heading joins its title), and a
+/// document by its best block: the block that states the answer competes with a whole file
+/// that repeats the query's words, and a long session's one turn with a short report.
+fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
+    const SEP: char = '\u{1}';
+    let mut units: Vec<(String, Document)> = Vec::new();
+    for loaded in documents {
+        let mut heading = String::new();
+        for block in &loaded.document.blocks {
+            if block.kind == "heading" {
+                heading = block.text.clone();
+                continue;
+            }
+            if block.id.is_empty() {
+                continue;
+            }
+            let title = format!("{} {heading}", loaded.document.title);
+            let unit = Document { title, blocks: vec![block.clone()], ..Document::default() };
+            units.push((format!("{}{SEP}{}", loaded.relative, block.id), unit));
+        }
+    }
+    let index = doc_core::search::SearchIndex::merge(in_parallel(&units, |(key, unit)| {
+        doc_core::search::build_index([(key.as_str(), unit)])
+    }));
+    let by_path: HashMap<&str, &Loaded> =
+        documents.iter().map(|loaded| (loaded.relative.as_str(), loaded)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut taken = [0usize; 2];
+    index
         .search(query)
         .into_iter()
         .filter_map(|result| {
-            let is_document = result.path.ends_with(".dx");
-            let taken = if is_document {
-                &mut documents_taken
-            } else {
-                &mut source_taken
-            };
-            if *taken >= limit {
+            let (path, block) = result.path.split_once(SEP)?;
+            let corpus = usize::from(!path.ends_with(".dx"));
+            if !seen.insert(path.to_string()) || taken[corpus] >= limit {
                 return None;
             }
-            *taken += 1;
-            by_path.get(result.path.as_str()).map(|loaded| Hit {
-                block: doc_core::search::best_block_id(&loaded.document, query),
+            taken[corpus] += 1;
+            by_path.get(path).map(|loaded| Hit {
+                block: Some(block.to_string()),
                 document: (*loaded).clone(),
                 score: result.score,
             })
         })
-        .collect();
+        .collect()
+}
 
-    let hits = cap_without_shutout(drop_noise(ranked), limit);
-    crate::coverage::record(directory, query, &hits);
-    Ok(hits)
+/// The folders `directory/.doc/search-also` names, one a line (`~/` is the home folder), that
+/// exist and are not `directory` itself.
+fn also_roots(directory: &Path) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    fs::read_to_string(directory.join(".doc").join("search-also"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.strip_prefix("~/").map_or_else(|| PathBuf::from(line), |rest| home.join(rest)))
+        .filter(|path| path.is_dir() && fs::canonicalize(path).ok() != fs::canonicalize(directory).ok())
+        .collect()
 }
 
 /// Truncate `ranked` (already best-score-first) to `limit` hits, without letting that cut

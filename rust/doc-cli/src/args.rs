@@ -22,6 +22,7 @@ const NEVER_VALUED: &[&str] = &[
     "help",
     "hidden",
     "ids",
+    "json",
     "no-path",
     "open",
     "pages",

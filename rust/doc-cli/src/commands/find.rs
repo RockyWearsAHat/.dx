@@ -56,6 +56,22 @@ pub fn run_search(args: &Args) -> Result<String, String> {
         .map_or(DEFAULT_SEARCH_LIMIT, |limit| limit as usize);
 
     let hits = workspace::search(&root, query, limit)?;
+    if args.present("json") {
+        // One line of JSON a hit, the answering block's whole text included: what a scorer or
+        // another tool reads without parsing the human layout.
+        let mut out = String::new();
+        for hit in &hits {
+            let text = hit.block.as_deref().and_then(|id| {
+                let scoped = doc_core::render::section(&hit.document.document, id)?;
+                Some(doc_core::render::text(&scoped, &doc_core::render::TextOptions::default()))
+            });
+            let line = serde_json::json!({
+                "path": hit.document.relative, "block": hit.block, "score": hit.score, "text": text,
+            });
+            out.push_str(&format!("{line}\n"));
+        }
+        return Ok(out);
+    }
     if hits.is_empty() {
         return Ok(format!("no documents match `{query}`\n"));
     }

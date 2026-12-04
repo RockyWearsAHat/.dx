@@ -119,7 +119,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         names: &["search", "find"],
-        flags: &["limit", "out"],
+        flags: &["limit", "out", "json"],
         run: |args| find::run_search(args).map(Output::Document),
     },
     Command {
@@ -449,7 +449,7 @@ mod tests {
                 ],
             ),
             ("png", vec!["section", "out", "pages", "block", "against"]),
-            ("search", vec!["limit"]),
+            ("search", vec!["limit", "json"]),
             ("coverage", vec!["window", "min-rate"]),
             ("source", vec!["block", "header"]),
             ("drift", vec!["session"]),

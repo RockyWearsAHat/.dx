@@ -14,6 +14,7 @@
 #![warn(clippy::all)]
 
 mod args;
+mod chat;
 mod commands;
 mod coverage;
 mod daemon;
