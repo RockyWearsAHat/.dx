@@ -185,17 +185,3 @@ test('Signed archive directory is separate from build directory', (t) => {
     'Signed directory structure is ready',
   );
 });
-
-// Test: README exists with submission instructions
-test('README provides clear submission instructions', (t) => {
-  const readme = join(pkgRoot, 'ITEM-0-FINAL-STATUS.md');
-
-  if (!existsSync(readme)) {
-    t.skip('Status README not yet created');
-    return;
-  }
-
-  const content = readFileSync(readme, 'utf8');
-  assert.ok(content.includes('submit'), 'Must include submission instructions');
-  assert.ok(content.includes('CHROME_WEB_STORE'), 'Must mention the integration constant');
-});

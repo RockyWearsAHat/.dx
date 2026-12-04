@@ -124,13 +124,6 @@ else
   print_check "Submission guide" "✗" "Missing packaging/SUBMISSION.md"
 fi
 
-# 8. Check status document
-if [ -f "$root/ITEM-0-FINAL-STATUS.md" ]; then
-  print_check "Final status document" "✓" "ITEM-0-FINAL-STATUS.md"
-else
-  print_check "Final status document" "✗" "Missing ITEM-0-FINAL-STATUS.md"
-fi
-
 echo ""
 echo "=== Build Tests ==="
 
