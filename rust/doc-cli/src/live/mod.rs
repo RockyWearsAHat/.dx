@@ -245,7 +245,13 @@ fn refresh_internal(
         });
     }
 
-    let mut keep: Vec<String> = branches.iter().map(|b| b.branch.clone()).collect();
+    // Only a branch materialized this pass keeps its checkout (and its build target): a merged,
+    // conflicted or deleted branch's copy is dead weight (onebit-core: 96 copies, 2.4 GB).
+    let mut keep: Vec<String> = branches
+        .iter()
+        .filter(|b| b.checkout.is_some())
+        .map(|b| b.branch.clone())
+        .collect();
     keep.push(base.to_string());
     if should_prune {
         let _ = checkout::prune(repo, &keep);

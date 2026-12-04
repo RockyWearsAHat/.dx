@@ -78,6 +78,27 @@ fn err(base_sha: String, branch_sha: String, msg: String) -> MergeStatus {
     }
 }
 
+/// Whether a remote's copy of `base` (`<remote>/<base>`) already holds `sha`. A local base can
+/// lag the remote it is integrated on (onebit-core's main is pushed to forge from worktrees,
+/// so its local `main` sat behind): 82 of 96 branches dx live kept a checkout for were merged.
+fn in_a_remote_base(repo: &Path, base: &str, sha: &str) -> bool {
+    git(
+        repo,
+        &[
+            "for-each-ref",
+            "--contains",
+            sha,
+            "--format=%(refname:short)",
+            "refs/remotes",
+        ],
+    )
+    .is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|name| name.rsplit_once('/').is_some_and(|(_, b)| b == base))
+    })
+}
+
 /// What merging `branch` into `base` would do, without touching any checkout.
 pub fn status(repo: &Path, base: &str, branch: &str) -> MergeStatus {
     let base_sha = match rev_parse(repo, base) {
@@ -102,6 +123,9 @@ pub fn status(repo: &Path, base: &str, branch: &str) -> MergeStatus {
         &["merge-base", "--is-ancestor", &branch_sha, &base_sha],
     ) {
         Ok(o) if o.code == Some(0) => return mk(MergeState::Merged, None, vec![]),
+        Ok(o) if o.code == Some(1) && in_a_remote_base(repo, base, &branch_sha) => {
+            return mk(MergeState::Merged, None, vec![]);
+        }
         Ok(o) if o.code == Some(1) => {}
         Ok(o) => {
             return err(
@@ -243,6 +267,18 @@ mod tests {
         std::fs::write(d.join(name), body).unwrap();
         g(d, &["add", "."]);
         g(d, &["commit", "-q", "-m", name]);
+    }
+
+    /// onebit-core's local main lags forge/main: a branch merged there is merged.
+    #[test]
+    fn merged_on_the_remote_base_is_merged() {
+        let d = repo("remote-base");
+        g(&d, &["checkout", "-q", "-b", "feat"]);
+        commit_file(&d, "b.txt", "b\n");
+        g(&d, &["update-ref", "refs/remotes/forge/main", "feat"]);
+        g(&d, &["checkout", "-q", "main"]);
+        assert_eq!(status(&d, "main", "feat").state, MergeState::Merged);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

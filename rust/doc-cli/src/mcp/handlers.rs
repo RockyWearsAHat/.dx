@@ -566,7 +566,10 @@ fn list(args: &Value, root: &Path) -> ToolResult {
             })
         })
         .collect();
-    let none_yet = documents.is_empty();
+    // A project whose documents exist but do not resolve has documents: offering to scaffold
+    // index.dx there invites writing over the one it has (onebit-core's, whose committed
+    // version is in no pack, listed as unresolved beside that offer).
+    let none_yet = documents.is_empty() && listing.unresolved.is_empty();
     let mut answer = json!({
         "workspace": directory.display().to_string(),
         "documents": documents,
