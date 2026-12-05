@@ -1332,6 +1332,8 @@ pub struct Hit {
     /// Id of the block that best matches the query — the hit's answer, so a caller can
     /// hand its text over (or read its section) without a second search.
     pub block: Option<String>,
+    /// The code the answer cites (see [`CodeMap`]); empty for a source file's hit.
+    pub cites: Vec<Citation>,
 }
 
 /// Search a project for `query`, best matches first — its documents *and* its source files.
@@ -1370,10 +1372,47 @@ pub fn search(directory: &Path, query: &str, limit: usize) -> Result<Vec<Hit>, S
         documents.extend(more);
     }
     let ranked = rank_by_block(&documents, query, limit);
-    let hits = cap_without_shutout(drop_noise(ranked), limit);
+    let mut hits = cap_without_shutout(drop_noise(ranked), limit);
+    // The code an answer cites is found in the corpus this search already loaded: one map of
+    // its files and definitions, built only when some hit can cite, and no further disk walk.
+    if hits.iter().any(|hit| !is_source(&hit.document.relative)) {
+        let map = CodeMap::of(&documents);
+        for hit in hits.iter_mut().filter(|hit| !is_source(&hit.document.relative)) {
+            let window = answer_window(hit, query);
+            hit.cites = map.cite(&window);
+        }
+    }
     crate::coverage::record(directory, query, &hits);
     Ok(hits)
 }
+
+/// The text a hit's answer is read from for its citations: its answering block from the line
+/// that answers the query, [`CITE_WINDOW`] bytes of it — the places named next to the answer,
+/// not every place a long ledger ever named.
+fn answer_window(hit: &Hit, query: &str) -> String {
+    let Some(block) = hit
+        .block
+        .as_deref()
+        .and_then(|id| hit.document.document.blocks.iter().find(|b| b.id == id))
+    else {
+        return String::new();
+    };
+    let mut text = block.text.clone();
+    for item in &block.items {
+        text.push('\n');
+        text.push_str(&item_text(item));
+    }
+    let start = doc_core::search::answering_line(&text, query).unwrap_or(0);
+    let window: String = text.lines().skip(start).collect::<Vec<_>>().join("\n");
+    let mut end = CITE_WINDOW.min(window.len());
+    while !window.is_char_boundary(end) {
+        end -= 1;
+    }
+    window[..end].to_string()
+}
+
+/// Bytes of an answer read for the places it cites (see [`answer_window`]).
+const CITE_WINDOW: usize = 1200;
 
 /// Rank every searchable block as its own unit (its section's heading joins its title), and a
 /// document by its best block: the block that states the answer competes with a whole file
@@ -1502,6 +1541,7 @@ fn rank_by_block(documents: &[Loaded], query: &str, limit: usize) -> Vec<Hit> {
             taken[corpus] += 1;
             by_path.get(path).map(|loaded| Hit {
                 block: Some(block.to_string()),
+                cites: Vec::new(),
                 document: (*loaded).clone(),
                 score,
             })
@@ -1564,10 +1604,13 @@ fn unit_pieces(block: &doc_core::model::Block) -> Vec<doc_core::model::Block> {
     let is_list = matches!(block.kind.as_str(), "bulleted-list" | "numbered-list" | "checklist");
     let mut pieces = vec![block.clone()];
     if is_list && block.items.len() > LIST_SPLIT {
+        // Only what ranking reads is carried: the kind and id, and the one item. Cloning the
+        // whole block for each item copied the list once per item, N² for a list of N.
         pieces.extend(block.items.iter().map(|item| doc_core::model::Block {
+            kind: block.kind.clone(),
+            id: block.id.clone(),
             items: vec![item.clone()],
-            text: String::new(),
-            ..block.clone()
+            ..doc_core::model::Block::default()
         }));
     }
     pieces
@@ -1723,71 +1766,151 @@ pub struct Citation {
     pub text: String,
 }
 
-/// The code a block cites, so a finding and the code behind it come back together — the
-/// graph half of a search: a fact in a document links to the lines it names without a
-/// second search. A citation is a file name with an extension and a line or line range
-/// (`name.c:94`, `dir/name.rs:10-20`); each resolves to a file whose path ends with the
-/// cited one under `directory` or a folder its `.doc/search-also` names, and shows
-/// [`CITE_CONTEXT`] lines either side. At most [`CITES_PER_HIT`], in the order cited;
-/// citations that name no file in reach are left out.
-#[must_use]
-pub fn citations(directory: &Path, text: &str) -> Vec<Citation> {
-    let mut roots = vec![directory.to_path_buf()];
-    roots.extend(also_roots(directory));
-    let mut found = Vec::new();
-    for (cited, first, last) in cited_places(text) {
-        if found.len() >= CITES_PER_HIT {
-            break;
+/// The project's code as one search loaded it: every source file by name, and every
+/// definition by the name it defines — what a document's citations resolve against.
+///
+/// Built from the corpus in hand, so resolving a citation costs a lookup, never a walk.
+/// Citations used to walk every search folder for each place each hit named, and read every
+/// file of every folder for each name; a search whose hits named a few dozen places took
+/// minutes.
+pub struct CodeMap<'a> {
+    /// Source files by file name (`fab_energy.c`), in corpus order: the folder searched first,
+    /// then its search-also folders.
+    files: HashMap<&'a str, Vec<&'a Loaded>>,
+    /// Definitions by the name they define: the file, and its first and last line.
+    definitions: HashMap<&'a str, (&'a Loaded, usize, usize)>,
+}
+
+impl<'a> CodeMap<'a> {
+    /// The map of `corpus`'s source files and their definitions.
+    #[must_use]
+    pub fn of(corpus: &'a [Loaded]) -> Self {
+        let mut files: HashMap<&str, Vec<&Loaded>> = HashMap::new();
+        let mut definitions = HashMap::new();
+        for loaded in corpus.iter().filter(|loaded| is_source(&loaded.relative)) {
+            let name = loaded.relative.rsplit('/').next().unwrap_or(&loaded.relative);
+            files.entry(name).or_default().push(loaded);
+            for block in &loaded.document.blocks {
+                if block.class_name != doc_core::search::DEFINITION_CLASS {
+                    continue;
+                }
+                if let Some((first, last)) = line_range(&block.id) {
+                    definitions.entry(block.label.as_str()).or_insert((loaded, first, last));
+                }
+            }
         }
-        let Some(file) = roots.iter().find_map(|root| find_file(root, &cited)) else {
-            continue;
-        };
-        let Ok(body) = fs::read_to_string(&file) else {
-            continue;
-        };
-        let lines: Vec<&str> = body.lines().collect();
-        if first == 0 || first > lines.len() {
-            continue;
-        }
-        let from = first.saturating_sub(CITE_CONTEXT).max(1);
-        let to = (last + CITE_CONTEXT).min(lines.len());
-        let shown = lines[from - 1..to].join("\n");
-        let path = file
-            .strip_prefix(directory)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let citation = Citation { path, lines: (from, to), text: shown };
-        if !found.contains(&citation) {
-            found.push(citation);
-        }
+        CodeMap { files, definitions }
     }
-    // A function named without its place (`bid_bits`, `market_tickets()`) is looked up where
-    // it is defined.
-    let names: Vec<String> = cited_names(text)
-        .into_iter()
-        .filter(|name| !found.iter().any(|c| c.text.contains(name.as_str())))
-        .collect();
-    if found.len() < CITES_PER_HIT && !names.is_empty() {
-        for (name, file, first, last) in find_definitions(&roots, &names) {
+
+    /// The code `text` cites: each `file.ext:line` or `file.ext:first-last` place whose file
+    /// is in the map (the first whose path ends with the one cited), with [`CITE_CONTEXT`]
+    /// lines either side; then each code name it cites without a place (`bid_bits`,
+    /// `market_tickets()`), from its definition's first line. At most [`CITES_PER_HIT`], in
+    /// the order cited; a place or a name the map does not hold is left out.
+    #[must_use]
+    pub fn cite(&self, text: &str) -> Vec<Citation> {
+        let mut found: Vec<Citation> = Vec::new();
+        for (cited, first, last) in cited_places(text) {
+            if found.len() >= CITES_PER_HIT {
+                return found;
+            }
+            let name = cited.rsplit('/').next().unwrap_or(&cited);
+            let Some(loaded) = self.files.get(name).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .find(|loaded| loaded.relative.ends_with(cited.as_str()))
+            }) else {
+                continue;
+            };
+            let lines = file_lines(loaded);
+            if first == 0 || first > lines.len() {
+                continue;
+            }
+            let from = first.saturating_sub(CITE_CONTEXT).max(1);
+            let to = (last + CITE_CONTEXT).min(lines.len());
+            push_citation(&mut found, loaded, &lines, from, to);
+        }
+        for name in cited_names(text) {
             if found.len() >= CITES_PER_HIT {
                 break;
             }
-            let Ok(body) = fs::read_to_string(&file) else { continue };
-            let lines: Vec<&str> = body.lines().collect();
-            let to = last.min(first + NAMED_LINES - 1).min(lines.len());
-            let path = file
-                .strip_prefix(directory)
-                .unwrap_or(&file)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let _ = name;
-            found.push(Citation { path, lines: (first, to), text: lines[first - 1..to].join("\n") });
+            if found.iter().any(|citation| citation.text.contains(name.as_str())) {
+                continue;
+            }
+            let Some((loaded, first, last)) = self.definitions.get(name.as_str()) else {
+                continue;
+            };
+            let lines = file_lines(loaded);
+            let to = (*last).min(first + NAMED_LINES - 1).min(lines.len());
+            if *first == 0 || *first > to {
+                continue;
+            }
+            push_citation(&mut found, loaded, &lines, *first, to);
         }
+        found
     }
-    found
 }
 
+/// A hit's citations as the wire carries them (`dx_search`, `dx search --json`): the path,
+/// the line range (`7-13`) and the lines' text of each.
+#[must_use]
+pub fn cites_json(cites: &[Citation]) -> serde_json::Value {
+    serde_json::Value::Array(
+        cites
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "path": c.path,
+                    "lines": format!("{}-{}", c.lines.0, c.lines.1),
+                    "text": c.text,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Add the citation of `loaded`'s lines `from..=to` (1-based) to `found`, unless it is there
+/// already.
+fn push_citation(found: &mut Vec<Citation>, loaded: &Loaded, lines: &[String], from: usize, to: usize) {
+    let citation = Citation {
+        path: loaded.relative.clone(),
+        lines: (from, to),
+        text: lines[from - 1..to].join("\n"),
+    };
+    if !found.contains(&citation) {
+        found.push(citation);
+    }
+}
+
+/// A source file's lines: from disk — it was listed at no more than [`MAX_SOURCE_BYTES`] —
+/// or, for a sparse worktree's file whose text came from git, rebuilt from its chunks.
+fn file_lines(loaded: &Loaded) -> Vec<String> {
+    if let Ok(text) = fs::read_to_string(&loaded.path) {
+        return text.lines().map(str::to_string).collect();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for block in &loaded.document.blocks {
+        if block.class_name == doc_core::search::DEFINITION_CLASS {
+            continue;
+        }
+        let Some((first, _)) = line_range(&block.id) else {
+            continue;
+        };
+        for (offset, line) in block.text.lines().enumerate() {
+            let at = first - 1 + offset;
+            if lines.len() <= at {
+                lines.resize(at + 1, String::new());
+            }
+            lines[at] = line.to_string();
+        }
+    }
+    lines
+}
+
+/// Lines shown either side of a cited line (see [`CodeMap::cite`]).
+const CITE_CONTEXT: usize = 3;
+/// Most citations one hit carries (see [`CodeMap::cite`]).
+const CITES_PER_HIT: usize = 3;
 /// Lines a citation by name shows from its definition's first line (its comment included).
 const NAMED_LINES: usize = 16;
 
@@ -1821,42 +1944,6 @@ fn cited_names(text: &str) -> Vec<String> {
 /// Shortest name [`cited_names`] reads as a code name.
 const MIN_NAME: usize = 4;
 
-/// Where each of `names` is defined under `roots`: (name, file, first line, last line), the
-/// first root's definition winning. One pass over the roots' source files, each read only
-/// when it holds one of the names.
-fn find_definitions(roots: &[PathBuf], names: &[String]) -> Vec<(String, PathBuf, usize, usize)> {
-    let mut found: Vec<(String, PathBuf, usize, usize)> = Vec::new();
-    for root in roots {
-        let mut files = git_listed_files(root).unwrap_or_else(|| {
-            let mut walked = Vec::new();
-            collect_source_files(root, &mut walked);
-            walked
-        });
-        files.sort();
-        for file in files {
-            if found.len() == names.len() {
-                return order_by(found, names);
-            }
-            let Ok(text) = fs::read_to_string(&file) else { continue };
-            if !names.iter().any(|name| text.contains(name.as_str())) {
-                continue;
-            }
-            for definition in doc_core::search::source_definitions(&text) {
-                if names.contains(&definition.name) && !found.iter().any(|f| f.0 == definition.name) {
-                    found.push((definition.name, file.clone(), definition.first, definition.last));
-                }
-            }
-        }
-    }
-    order_by(found, names)
-}
-
-/// `found` in the order `names` lists them.
-fn order_by(mut found: Vec<(String, PathBuf, usize, usize)>, names: &[String]) -> Vec<(String, PathBuf, usize, usize)> {
-    found.sort_by_key(|f| names.iter().position(|n| *n == f.0).unwrap_or(usize::MAX));
-    found
-}
-
 /// Whether a search hit's path is a source file rather than a document, a note or a
 /// conversation: a source file cites nothing worth resolving, it *is* the code.
 #[must_use]
@@ -1864,11 +1951,6 @@ pub fn is_source(relative: &str) -> bool {
     let lower = relative.to_ascii_lowercase();
     !(lower.ends_with(".dx") || lower.ends_with(".md") || lower.ends_with(".jsonl"))
 }
-
-/// Lines shown either side of a cited line (see [`citations`]).
-const CITE_CONTEXT: usize = 3;
-/// Most citations one hit resolves (see [`citations`]).
-const CITES_PER_HIT: usize = 3;
 
 /// The `file.ext:line` and `file.ext:first-last` places named in `text`, in order.
 fn cited_places(text: &str) -> Vec<(String, usize, usize)> {
@@ -1892,42 +1974,6 @@ fn cited_places(text: &str) -> Vec<(String, usize, usize)> {
     }
     places
 }
-
-/// The file under `root` whose path ends with `cited`, skipping build and dependency folders;
-/// the shallowest when several do.
-fn find_file(root: &Path, cited: &str) -> Option<PathBuf> {
-    let direct = root.join(cited);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let name = cited.rsplit('/').next()?;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    let mut best: Option<(usize, PathBuf)> = None;
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > FIND_DEPTH {
-            continue;
-        }
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let file_name = entry.file_name();
-            let file_name = file_name.to_string_lossy();
-            if path.is_dir() {
-                if !file_name.starts_with('.') && !matches!(file_name.as_ref(), "target" | "node_modules" | "build" | "dist") {
-                    stack.push((path, depth + 1));
-                }
-            } else if file_name == name
-                && path.to_string_lossy().replace('\\', "/").ends_with(cited)
-                && best.as_ref().is_none_or(|(d, _)| depth < *d)
-            {
-                best = Some((depth, path));
-            }
-        }
-    }
-    best.map(|(_, path)| path)
-}
-
-/// How deep [`find_file`] looks under a folder.
-const FIND_DEPTH: usize = 8;
 
 /// The folders `directory/.doc/search-also` names, one a line (`~/` is the home folder), that
 /// exist and are not `directory` itself.
@@ -2033,24 +2079,70 @@ fn drop_noise(ranked: Vec<Hit>) -> Vec<Hit> {
 
 #[cfg(test)]
 mod tests {
+    /// A source file of `text` at `relative` under `root`, loaded as search loads it.
+    fn source_at(root: &Path, relative: &str, text: &str) -> Loaded {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        fs::write(&path, text).expect("write");
+        Loaded {
+            path,
+            relative: relative.to_string(),
+            document: doc_core::search::source_document(relative, text),
+        }
+    }
+
     #[test]
-    fn a_finding_brings_the_lines_it_cites() {
+    fn a_finding_brings_the_lines_it_cites_and_the_functions_it_names() {
         let root = std::env::temp_dir().join(format!("dx-cites-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("src")).expect("dir");
         let body: String = (1..=20).map(|n| format!("line {n}\n")).collect();
-        fs::write(root.join("src").join("market.c"), body).expect("write");
-        fs::write(root.join("src").join("rent.c"), "int a;\n/* whether a bid keeps its room */\nstatic int energy_keeps(double b) {\n    return b > 0;\n}\n").expect("write");
-        let named = citations(&root, "rent is kept by `energy_keeps`, see bid_bits() too");
-        assert_eq!(named.len(), 1, "{named:?}");
-        assert_eq!((named[0].path.as_str(), named[0].lines), ("src/rent.c", (2, 5)));
-        let cites = citations(&root, "the arrival bids everything (market.c:10, see `src/market.c:12-13`; gone.c:4)");
+        let corpus = vec![
+            source_at(&root, "src/market.c", &body),
+            source_at(
+                &root,
+                "src/rent.c",
+                "int a;\n/* whether a bid keeps its room */\nstatic int energy_keeps(double b) {\n    return b > 0;\n}\n",
+            ),
+        ];
+        let map = CodeMap::of(&corpus);
+        let cites = map.cite("the arrival bids everything (market.c:10, see `src/market.c:12-13`; gone.c:4)");
         assert_eq!(cites.len(), 2, "{cites:?}");
-        assert_eq!(cites[0].path, "src/market.c");
-        assert_eq!(cites[0].lines, (7, 13));
+        assert_eq!((cites[0].path.as_str(), cites[0].lines), ("src/market.c", (7, 13)));
         assert!(cites[0].text.contains("line 10"));
         assert_eq!(cites[1].lines, (9, 16));
+        let named = map.cite("rent is kept by `energy_keeps`, see bid_bits() too");
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert_eq!((named[0].path.as_str(), named[0].lines), ("src/rent.c", (2, 5)));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The regression this replaced: resolving walked every search folder for each place a
+    /// hit named, and a hit naming many places took minutes. Now a place the corpus does not
+    /// hold costs a map lookup, whatever the disk around it holds.
+    #[test]
+    fn a_hit_naming_many_unknown_places_resolves_at_once() {
+        let corpus = vec![Loaded {
+            path: PathBuf::from("/nowhere/a.c"),
+            relative: "a.c".to_string(),
+            document: doc_core::search::source_document("a.c", "int a;\n"),
+        }];
+        let map = CodeMap::of(&corpus);
+        let text: String = (0..5000).map(|n| format!("gone{n}.c:{n} `missing_{n}` ")).collect();
+        let started = std::time::Instant::now();
+        assert!(map.cite(&text).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_sparse_files_cited_lines_are_rebuilt_from_its_chunks() {
+        let text = "one\ntwo\nthree\n\nfive\nsix\n";
+        let loaded = Loaded {
+            path: PathBuf::from("/not/on/disk/x.rs"),
+            relative: "x.rs".to_string(),
+            document: doc_core::search::source_document("x.rs", text),
+        };
+        let lines = file_lines(&loaded);
+        assert_eq!(lines[..6], ["one", "two", "three", "", "five", "six"]);
     }
 
     #[test]
@@ -2544,6 +2636,7 @@ mod tests {
             },
             score,
             block: None,
+            cites: Vec::new(),
         };
 
         let ranked = vec![
@@ -2578,6 +2671,7 @@ mod tests {
             },
             score,
             block: None,
+            cites: Vec::new(),
         };
 
         let ranked = vec![
@@ -2607,6 +2701,7 @@ mod tests {
             },
             score,
             block: None,
+            cites: Vec::new(),
         };
 
         let kept = cap_without_shutout(vec![hit("doc-1.dx", 9.0), hit("answer.rs", 8.0)], 1);
@@ -2627,6 +2722,7 @@ mod tests {
             },
             score,
             block: None,
+            cites: Vec::new(),
         };
 
         let kept = drop_noise(vec![
@@ -2656,6 +2752,7 @@ mod tests {
             },
             score: 0.0001,
             block: None,
+            cites: Vec::new(),
         };
         assert_eq!(drop_noise(vec![only]).len(), 1);
     }

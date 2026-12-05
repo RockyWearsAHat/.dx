@@ -320,7 +320,9 @@ pub fn serve(root: &Path) -> std::io::Result<()> {
     let restarted = std::env::var_os(REEXEC_MARK).is_some();
     keep_reports_current(root);
     let mut input = BufReader::new(std::io::stdin().lock());
-    let mut output = std::io::stdout().lock();
+    // Not `stdout().lock()`: a lock cannot move to the threads that answer read-only calls
+    // (see `serve_buffered`); every line is written whole under the loop's own lock instead.
+    let mut output = std::io::stdout();
     serve_buffered(root, &mut input, &mut output, engine.as_ref(), restarted)
 }
 
@@ -375,46 +377,93 @@ fn keep_reports_current(root: &Path) {
 /// The serving loop behind [`serve`]: answer requests line by line — and keep the engine
 /// current.
 ///
+/// A read-only call ([`READ_ALONGSIDE`]) is answered on a thread of its own, so it never
+/// waits behind a slow call: one server serves a whole session, its agents included, and a
+/// search queued behind another agent's minutes-long `dx_run` (or a search of a huge
+/// folder) used to wait it out — measured, a search of a small folder took 38.9 s behind a
+/// 38.9 s search. Every other call is answered in order, one at a time, as before, so edits
+/// and runs never interleave. Each response is written whole under one lock, so lines never
+/// mix; JSON-RPC pairs them by id, so their order is free.
+///
 /// MCP clients hold a server for the life of a session, which outlives any `dx` upgrade:
 /// without the drift check, every long-lived agent session keeps running the engine it
 /// started with, old bugs included, until a person thinks to restart the assistant. So
 /// after each answer, if the binary on disk no longer matches `engine` — the fingerprint
 /// recorded at startup — the server re-execs it in place: same arguments, same stdio, and
 /// the next request is served by the new engine. The check runs only while the reader's
-/// own buffer is empty: bytes still in the kernel pipe survive an exec, bytes already
-/// buffered here would not, so a pipelined request is never dropped (drift is caught
-/// after a later answer instead).
-fn serve_buffered<R: std::io::Read, W: Write>(
+/// own buffer is empty and no answer is in flight: bytes still in the kernel pipe survive
+/// an exec, bytes already buffered here or an answer half-computed would not, so a request
+/// is never dropped (drift is caught after a later answer instead).
+fn serve_buffered<R: std::io::Read, W: Write + Send>(
     root: &Path,
     input: &mut BufReader<R>,
     output: &mut W,
     engine: Option<&(PathBuf, EngineFingerprint)>,
     restarted: bool,
 ) -> std::io::Result<()> {
+    let output = std::sync::Mutex::new(output);
     if restarted {
-        writeln!(output, "{}", tools_changed_notification())?;
-        output.flush()?;
+        write_line(&output, &tools_changed_notification())?;
     }
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            return Ok(()); // clean end of input: the client disconnected
-        }
-        if let Some(encoded) = answer(&line, root) {
-            writeln!(output, "{encoded}")?;
-            output.flush()?;
-        }
-        if let Some((exe, recorded)) = engine {
-            if input.buffer().is_empty() && engine_drifted(exe, recorded) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "dx mcp — binary updated on disk; restarting with the new engine"
-                );
-                reexec(exe); // returns only if the exec failed; keep serving then
+    let in_flight = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                return Ok(()); // clean end of input: the client disconnected (the scope
+                               // waits for answers still in flight)
+            }
+            if reads_alongside(&line) {
+                in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (request, output, in_flight) = (line.clone(), &output, &in_flight);
+                scope.spawn(move || {
+                    if let Some(encoded) = answer(&request, root) {
+                        let _ = write_line(output, &encoded);
+                    }
+                    in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            } else if let Some(encoded) = answer(&line, root) {
+                write_line(&output, &encoded)?;
+            }
+            if let Some((exe, recorded)) = engine {
+                let idle = in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0;
+                if input.buffer().is_empty() && idle && engine_drifted(exe, recorded) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "dx mcp — binary updated on disk; restarting with the new engine"
+                    );
+                    reexec(exe); // returns only if the exec failed; keep serving then
+                }
             }
         }
-    }
+    })
+}
+
+/// The tools a call to may be answered alongside others ([`serve_buffered`]): they read
+/// and change nothing a concurrent call could see half-done.
+const READ_ALONGSIDE: &[&str] = &["dx_search", "dx_list", "dx_outline"];
+
+/// Whether a wire line is a call to a [`READ_ALONGSIDE`] tool.
+fn reads_alongside(line: &str) -> bool {
+    let Ok(request) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    request.get("method").and_then(Value::as_str) == Some("tools/call")
+        && request
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| READ_ALONGSIDE.contains(&name))
+}
+
+/// Write one response line whole and flush it, under the loop's lock.
+fn write_line<W: Write>(output: &std::sync::Mutex<&mut W>, line: &str) -> std::io::Result<()> {
+    let mut output = output
+        .lock()
+        .map_err(|_| std::io::Error::other("the output lock was poisoned"))?;
+    output.write_all(format!("{line}\n").as_bytes())?;
+    output.flush()
 }
 
 /// Answer one wire line: parse, dispatch, encode. `None` for blank lines and
@@ -932,6 +981,40 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let second: Value = serde_json::from_str(lines[1]).expect("json");
         assert_eq!(second["id"], 2);
+    }
+
+    #[test]
+    fn read_only_calls_are_answered_alongside_and_every_line_comes_back_whole() {
+        let root = project("alongside");
+        let mut input = String::new();
+        for id in 0..24 {
+            let call = if id % 3 == 0 {
+                request(id, "ping", json!({}))
+            } else {
+                request(id, "tools/call", json!({ "name": "dx_search", "arguments": { "query": "install" } }))
+            };
+            input.push_str(&serde_json::to_string(&call).expect("json"));
+            input.push('\n');
+        }
+        let mut output = Vec::new();
+        serve_buffered(
+            &root,
+            &mut BufReader::new(input.as_bytes()),
+            &mut output,
+            None,
+            false,
+        )
+        .expect("serve");
+        let mut ids: Vec<i64> = std::str::from_utf8(&output)
+            .expect("utf8")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a whole json line"))
+            .map(|response| response["id"].as_i64().expect("id"))
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..24).collect::<Vec<i64>>());
+        assert!(reads_alongside(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dx_search"}}"#));
+        assert!(!reads_alongside(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dx_run"}}"#));
     }
 
     #[test]

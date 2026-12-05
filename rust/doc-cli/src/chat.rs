@@ -98,9 +98,18 @@ fn parsed(file: &Path, cache: &Path) -> Parsed {
         }
     }
     state.offset += whole as u64;
+    // Written aside and renamed into place: two searches answered at once may both bring
+    // the same session's cache up to date, and a cache written over by both is torn.
     if fs::create_dir_all(cache).is_ok() {
         if let Ok(json) = serde_json::to_vec(&state) {
-            let _ = fs::write(&cached_at, json);
+            let aside = cached_at.with_extension(format!(
+                "json.{}.{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            if fs::write(&aside, json).is_ok() && fs::rename(&aside, &cached_at).is_err() {
+                let _ = fs::remove_file(&aside);
+            }
         }
     }
     state

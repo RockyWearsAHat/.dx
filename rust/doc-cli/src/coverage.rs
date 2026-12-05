@@ -112,7 +112,9 @@ pub fn record(directory: &Path, query: &str, hits: &[Hit]) {
     else {
         return;
     };
-    if writeln!(file, "{line}").is_err() {
+    // One write: searches answered alongside each other append to the same log, and a
+    // line written in pieces could interleave with another's.
+    if file.write_all(format!("{line}\n").as_bytes()).is_err() {
         return;
     }
     drop(file);
@@ -256,6 +258,7 @@ mod tests {
             document: loaded(relative),
             score: 1.0,
             block: None,
+            cites: Vec::new(),
         }
     }
 

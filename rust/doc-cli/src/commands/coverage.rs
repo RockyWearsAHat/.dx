@@ -112,6 +112,7 @@ mod tests {
             },
             score: 1.0,
             block: None,
+            cites: Vec::new(),
         }
     }
 
